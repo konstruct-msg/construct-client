@@ -157,7 +157,9 @@ pub enum ClientCommand {
     ChangeUsername(String),
     SetDiscoverable(bool),
     SetDeliveryReceipts(bool),
-    /// Sign out another device of this account; `None`: every other one.
+    /// Sign out another device of this account; `None`: every other one. The primary device's
+    /// only: the server refuses it from a linked device (vault decisions/
+    /// access-renews-by-device-signature п. 5).
     RevokeDevices(Option<String>),
     /// Our name and picture, as a new version sent to everyone we share them with.
     SetProfile {
@@ -177,10 +179,9 @@ pub enum ClientCommand {
         contact_id: String,
         on: bool,
     },
-    /// Sign out here: the server is told, then this device is wiped.
+    /// Sign out here: the server is told, then this device is wiped. Other devices are signed
+    /// out by the primary ([`ClientCommand::RevokeDevices`]).
     Logout,
-    /// Sign out every device of the account, this one wiped too.
-    LogoutEverywhere,
     /// Delete the account on the server, then wipe this device. `local_only`: wipe only, for when
     /// the server refused or cannot be reached (iOS "delete locally only").
     DeleteAccount {
@@ -668,8 +669,7 @@ impl Client {
             ClientCommand::ShareProfile { contact_id, on } => self.share_profile(contact_id, on),
             ClientCommand::SetAlias { contact_id, alias } => self.set_alias(contact_id, alias),
             ClientCommand::RenameDevice(name) => self.rename_device(name),
-            ClientCommand::Logout => self.sign_out(false),
-            ClientCommand::LogoutEverywhere => self.sign_out(true),
+            ClientCommand::Logout => self.sign_out(),
             ClientCommand::DeleteAccount { local_only } => self.delete_account(local_only),
             ClientCommand::ClearMediaCache => self.clear_media_cache(),
             ClientCommand::RevokeInvites(jtis) => self.revoke_invites(jtis),
