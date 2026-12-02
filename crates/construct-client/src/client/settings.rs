@@ -347,7 +347,10 @@ impl Client {
         });
     }
 
-    /// Sign out other devices of this account: `device_id`, or every one but this.
+    /// Sign out other devices of this account: `device_id`, or every one but this ("sign out of
+    /// all devices but this one"). The primary device's only — the server refuses a linked device
+    /// anything but itself — so a linked device is told so before anything is sent. One that
+    /// stays is named: a silent partial sign-out reads as done.
     pub(super) fn revoke_devices(&self, device_id: Option<String>) {
         let grpc = self.grpc.clone();
         let own = self.device_id.clone();
@@ -357,18 +360,22 @@ impl Client {
             let targets = match device_id {
                 Some(id) => vec![id],
                 None => match crate::grpc::list_devices(&grpc).await {
-                    Ok(devices) => devices
-                        .into_iter()
-                        .filter(|d| !d.is_current && d.device_id != own)
-                        .map(|d| d.device_id)
-                        .collect(),
+                    Ok(devices) => match others_to_sign_out(&devices, &own) {
+                        Some(others) => others,
+                        None => return notice(&events, ONLY_THE_PRIMARY.to_owned()),
+                    },
                     Err(e) => return notice(&events, format!("Devices not loaded: {e}")),
                 },
             };
+            let mut stayed = Vec::new();
             for id in targets.into_iter().filter(|id| *id != own) {
                 if let Err(e) = crate::grpc::revoke_device(&grpc, &id).await {
-                    notice(&events, revoke_failure(&id, &e));
+                    tracing::warn!(device = %&id[..8.min(id.len())], "not signed out: {e}");
+                    stayed.push((id, e));
                 }
+            }
+            if let Some(text) = not_signed_out(&stayed) {
+                notice(&events, text);
             }
             let _ = reload.send(super::Inbox::Command(super::ClientCommand::LoadSettings));
         });
@@ -409,6 +416,41 @@ fn device_name(store: &crate::local_store::LocalStore) -> String {
         .unwrap_or_else(|| crate::device_meta::default_name().to_owned())
 }
 
+const ONLY_THE_PRIMARY: &str = "Other devices can be signed out only from the main device — the one the account was created on";
+
+/// Every device but this one, when this one is the account's primary; `None` when it is not, or
+/// the list does not have it (vault decisions/access-renews-by-device-signature п. 5).
+fn others_to_sign_out(devices: &[crate::grpc::Device], own: &str) -> Option<Vec<String>> {
+    let this = devices
+        .iter()
+        .find(|d| d.is_current || d.device_id == own)?;
+    if !this.is_primary {
+        return None;
+    }
+    Some(
+        devices
+            .iter()
+            .filter(|d| !d.is_current && d.device_id != own)
+            .map(|d| d.device_id.clone())
+            .collect(),
+    )
+}
+
+/// One notice for every device that stayed, by the eight characters every log line prints.
+fn not_signed_out(stayed: &[(String, GrpcError)]) -> Option<String> {
+    match stayed {
+        [] => None,
+        [(id, e)] => Some(revoke_failure(id, e)),
+        many => Some(format!(
+            "These devices were not signed out: {}. Try again",
+            many.iter()
+                .map(|(id, _)| format!("{}…", &id[..8.min(id.len())]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 fn revoke_failure(id: &str, e: &GrpcError) -> String {
     let short = &id[..8.min(id.len())];
     match e {
@@ -416,6 +458,8 @@ fn revoke_failure(id: &str, e: &GrpcError) -> String {
         GrpcError::Status { code: 9, .. } => {
             format!("Device {short}… is the account's main device and stays signed in")
         }
+        // A linked device asked for another one (server #203).
+        GrpcError::Status { code: 7, .. } => ONLY_THE_PRIMARY.to_owned(),
         e => format!("Device {short}… not signed out: {e}"),
     }
 }
@@ -444,6 +488,56 @@ mod tests {
             Some("6668 7AAD F862 BD77")
         );
         assert_eq!(fingerprint(&[]), None);
+    }
+
+    fn device(id: &str, current: bool, primary: bool) -> crate::grpc::Device {
+        crate::grpc::Device {
+            device_id: id.to_owned(),
+            created_at: 0,
+            is_current: current,
+            is_primary: primary,
+            sealed_metadata: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_the_primary_signs_the_others_out() {
+        let primary = [
+            device("aaaa1111", true, true),
+            device("bbbb2222", false, false),
+        ];
+        assert_eq!(
+            others_to_sign_out(&primary, "aaaa1111"),
+            Some(vec!["bbbb2222".to_owned()])
+        );
+        let linked = [
+            device("aaaa1111", false, true),
+            device("bbbb2222", true, false),
+        ];
+        assert_eq!(others_to_sign_out(&linked, "bbbb2222"), None);
+        let without_this = [device("aaaa1111", false, true)];
+        assert_eq!(others_to_sign_out(&without_this, "cccc3333"), None);
+    }
+
+    #[test]
+    fn every_device_that_stayed_is_named() {
+        let refused = |code| GrpcError::Status {
+            code,
+            message: String::new(),
+        };
+        assert_eq!(not_signed_out(&[]), None);
+        assert_eq!(
+            not_signed_out(&[("bbbb2222xx".to_owned(), refused(7))]).as_deref(),
+            Some(ONLY_THE_PRIMARY)
+        );
+        assert_eq!(
+            not_signed_out(&[
+                ("bbbb2222xx".to_owned(), refused(14)),
+                ("cccc3333yy".to_owned(), refused(14)),
+            ])
+            .as_deref(),
+            Some("These devices were not signed out: bbbb2222…, cccc3333…. Try again")
+        );
     }
 
     #[test]

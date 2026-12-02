@@ -30,8 +30,8 @@
 //! `--revoke <device id|others>` signs out a device of the account, or all but this one;
 //! `--rename-device <name>` names this device for the account's others.
 //!
-//! `--goodbye logout|everywhere|delete|local`: once started, sign out here, sign out every device,
-//! delete the account, or wipe only this device; prints `LOGGED_OUT` (or `DELETE_FAILED`) and stops.
+//! `--goodbye logout|delete|local`: once started, sign out here, delete the account, or wipe only
+//! this device; prints `LOGGED_OUT` (or `DELETE_FAILED`) and stops.
 //!
 //! `--profile <name>` [`--avatar <jpeg>`]: set our shared name and picture; `--share-with <id>`:
 //! share our profile with that contact. A profile shared with us prints `CONTACT`.
@@ -402,7 +402,6 @@ async fn main() {
                 }
                 match args.goodbye.as_deref() {
                     Some("logout") => client.send(ClientCommand::Logout),
-                    Some("everywhere") => client.send(ClientCommand::LogoutEverywhere),
                     Some("delete") => {
                         client.send(ClientCommand::DeleteAccount { local_only: false })
                     }

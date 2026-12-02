@@ -211,14 +211,11 @@ pub async fn set_discoverable(client: &GrpcClient, discoverable: bool) -> Result
 /// `AuthService.Logout`: the server stops taking this session's tokens, and with `all_devices`
 /// every device's. It marks the devices inactive, so a revoked one wipes itself when it next
 /// signs in (decisions/sign-out-wipes-the-device.md).
-pub async fn logout(
-    client: &GrpcClient,
-    access_token: &str,
-    all_devices: bool,
-) -> Result<(), GrpcError> {
+pub async fn logout(client: &GrpcClient, access_token: &str) -> Result<(), GrpcError> {
+    // `all_devices` is left false: it never took the other devices out (vault todo 375).
     let req = LogoutRequest {
         access_token: access_token.to_owned(),
-        all_devices,
+        all_devices: false,
     };
     let bytes = client
         .unary(paths::AUTH_LOGOUT, &req.encode_to_vec())

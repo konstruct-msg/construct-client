@@ -600,52 +600,20 @@ impl Client {
     /// to go; an unreachable server does not keep the device signed in (it was asked to sign out),
     /// it only leaves the session live there until the token runs out.
     ///
-    /// `all_devices`: the others are revoked one by one first. `Logout` with `all_devices` only
-    /// revokes refresh tokens; a device still active signs in again with its key and goes on.
-    /// The server refuses to revoke the account's first device, which then stays signed in.
-    pub(super) fn sign_out(&mut self, all_devices: bool) {
+    /// This device only. "Sign out everywhere" is gone (vault todo 375): `Logout` with
+    /// `all_devices` never took the other devices out — they signed in again with their keys —
+    /// and the others are the primary's to take out, one `RevokeDevice` each.
+    pub(super) fn sign_out(&mut self) {
         self.stop_session();
         let (grpc, token) = (self.grpc.clone(), self.access_token.clone());
-        let own = self.device_id.clone();
-        let (events, inbox) = (self.events.clone(), self.inbox.clone());
+        let inbox = self.inbox.clone();
         tokio::spawn(async move {
-            let mut kept = 0;
-            if all_devices {
-                let others = tokio::time::timeout(SERVER_GOODBYE, crate::grpc::list_devices(&grpc))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
-                for d in others
-                    .iter()
-                    .filter(|d| !d.is_current && d.device_id != own)
-                {
-                    let revoked = tokio::time::timeout(
-                        SERVER_GOODBYE,
-                        crate::grpc::revoke_device(&grpc, &d.device_id),
-                    )
-                    .await;
-                    if !matches!(revoked, Ok(Ok(()))) {
-                        tracing::warn!(device = %&d.device_id[..8.min(d.device_id.len())], "not revoked");
-                        kept += 1;
-                    }
-                }
-            }
-            let told = tokio::time::timeout(
-                SERVER_GOODBYE,
-                crate::grpc::logout(&grpc, &token, all_devices),
-            )
-            .await;
+            let told =
+                tokio::time::timeout(SERVER_GOODBYE, crate::grpc::logout(&grpc, &token)).await;
             match &told {
-                Ok(Ok(())) => tracing::info!(all_devices, "signed out on the server"),
-                Ok(Err(e)) => tracing::warn!(all_devices, "the server was not told: {e}"),
-                Err(_) => tracing::warn!(all_devices, "the server did not answer the sign-out"),
-            }
-            // The account's first device is refused by the server, by design.
-            if kept > 0 {
-                let _ = events.send(ClientEvent::Notice(format!(
-                    "{kept} other device(s) are still signed in: the server did not sign them out"
-                )));
+                Ok(Ok(())) => tracing::info!("signed out on the server"),
+                Ok(Err(e)) => tracing::warn!("the server was not told: {e}"),
+                Err(_) => tracing::warn!("the server did not answer the sign-out"),
             }
             let _ = inbox.send(super::Inbox::Wipe);
         });
