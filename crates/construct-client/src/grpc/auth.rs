@@ -5,8 +5,7 @@ use prost::Message;
 use crate::proto::services::v1::{
     AuthenticateDeviceRequest, AuthenticateDeviceResponse, ConfirmDeviceLinkRequest,
     ConfirmDeviceLinkResponse, DevicePublicKeys, GetPowChallengeRequest, GetPowChallengeResponse,
-    PowSolution, RefreshTokenRequest, RefreshTokenResponse, RegisterDeviceRequest,
-    RegisterDeviceResponse,
+    PowSolution, RegisterDeviceRequest, RegisterDeviceResponse,
 };
 
 use super::client::GrpcClient;
@@ -86,27 +85,6 @@ pub async fn authenticate_device(
     let resp = AuthenticateDeviceResponse::decode(bytes.as_slice())
         .map_err(|e| GrpcError::transport(format!("AuthenticateDevice decode: {e}")))?;
     tokens_from(resp.tokens)
-}
-
-pub async fn refresh_token(
-    client: &GrpcClient,
-    refresh_token: &str,
-    device_id: &str,
-) -> Result<(String, String, i64), GrpcError> {
-    let req = RefreshTokenRequest {
-        refresh_token: refresh_token.to_string(),
-        device_id: device_id.to_string(),
-    };
-    let bytes = client
-        .unary(paths::AUTH_REFRESH, &req.encode_to_vec())
-        .await?;
-    let resp = RefreshTokenResponse::decode(bytes.as_slice())
-        .map_err(|e| GrpcError::transport(format!("RefreshToken decode: {e}")))?;
-    Ok((
-        resp.access_token,
-        resp.refresh_token.unwrap_or_default(),
-        resp.expires_at,
-    ))
 }
 
 pub async fn confirm_device_link(
