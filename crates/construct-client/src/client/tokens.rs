@@ -1,35 +1,20 @@
-//! Access tokens: scheduled and on-demand refresh, device re-authentication when the refresh
-//! token is refused, and re-saving the session with the new tokens.
+//! Access tokens: renewed on a timer and on demand by signing in with the device key, and the
+//! session re-saved with the new tokens.
 
 use super::{AuthMsg, Client, ClientEvent, Inbox, auth::AuthSuccess};
 use crate::{bridge::TokenRefreshMsg, config::Session};
 
 impl Client {
+    /// Renew now: the stream was refused (gRPC 16). A sign-in with the device key.
     pub(super) fn refresh_token_now(&self) {
-        let Some(session) = self.current_session.clone() else {
-            return;
-        };
-        let inbox = self.inbox.clone();
-        let mut rx = crate::bridge::spawn_token_refresh_now(
-            self.grpc.clone(),
-            session.device_id,
-            session.refresh_token,
-        );
-        tokio::spawn(async move {
-            if let Some(msg) = rx.recv().await {
-                let _ = inbox.send(Inbox::TokenRefresh(msg));
-            }
-        });
+        if self.current_session.is_some() {
+            self.start_device_reauth();
+        }
     }
 
     pub(super) fn start_token_refresh(&self, session: &Session) {
         let inbox = self.inbox.clone();
-        let mut rx = crate::bridge::spawn_token_refresh(
-            self.grpc.clone(),
-            session.device_id.clone(),
-            session.refresh_token.clone(),
-            session.expires_at,
-        );
+        let mut rx = crate::bridge::spawn_token_refresh(session.expires_at);
         tokio::spawn(async move {
             if let Some(msg) = rx.recv().await {
                 let _ = inbox.send(Inbox::TokenRefresh(msg));
@@ -37,36 +22,19 @@ impl Client {
         });
     }
 
-    /// Take in a token-refresh result.
+    /// The renewal timer fired.
     pub(super) fn apply_token_refresh(&mut self, msg: TokenRefreshMsg) {
         match msg {
-            TokenRefreshMsg::Refreshed {
-                access_token,
-                refresh_token,
-                expires_at,
-            } => {
-                self.access_token = access_token.clone();
-                self.grpc.set_token(Some(access_token.clone()));
-                if let Some(mut session) = self.current_session.clone() {
-                    session.access_token = access_token;
-                    session.refresh_token = refresh_token;
-                    session.expires_at = expires_at;
-                    self.persist_session(session);
-                }
-            }
-            TokenRefreshMsg::FailedTransport(e) => {
-                tracing::warn!("Token refresh transport failure ({e}) — keeping tokens");
-            }
-            TokenRefreshMsg::FailedAuth(e) => {
-                tracing::warn!("Token refresh rejected ({e}) — attempting device re-auth");
+            TokenRefreshMsg::Due => {
+                tracing::info!("Access token due — signing in with the device key");
                 self.start_device_reauth();
             }
         }
     }
 
-    /// Fall back to device signing-key authentication when the refresh token is expired or
-    /// rejected (e.g. key rotation on redeploy). Success arrives as a normal
-    /// [`AuthMsg::Success`], which updates tokens and persists the session.
+    /// Sign in with the device signing key: every renewal of the access token. Success arrives
+    /// as a normal [`AuthMsg::Success`], which updates tokens, persists the session and starts
+    /// the next renewal timer.
     fn start_device_reauth(&self) {
         let Some(session) = self.current_session.clone() else {
             return self.emit(ClientEvent::Notice(
@@ -102,14 +70,5 @@ impl Client {
             };
             let _ = inbox.send(Inbox::Auth(msg));
         });
-    }
-
-    fn persist_session(&mut self, session: Session) {
-        // Keep the in-memory copy fresh so token refreshes need no disk read.
-        self.current_session = Some(session.clone());
-        self.start_token_refresh(&session);
-        if let Err(e) = self.save_session(&session) {
-            tracing::warn!(error = %e, "refreshed tokens not saved");
-        }
     }
 }

@@ -41,7 +41,7 @@ pub use auth::{
     AuthTokens, JoinRequest, LinkResult, approve_join_request, authenticate_device,
     check_join_request, confirm_device_link, device_link_result, device_public_keys,
     get_pow_challenge, get_recovery_status, initiate_device_link, publish_device_certificate,
-    refresh_token, register_device, set_recovery_key, submit_join_request,
+    register_device, set_recovery_key, submit_join_request,
 };
 pub use client::GrpcClient;
 pub use error::GrpcError;
