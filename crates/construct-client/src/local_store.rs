@@ -749,8 +749,8 @@ impl LocalStore {
         )?)
     }
 
-    /// `reactor`'s reaction on `target`, set or taken back, if `clock` is newer than the one
-    /// held (iOS `ReactionReducer`). Returns whether anything changed.
+    /// `reactor`'s reaction on `target`, set or taken back, as the core's `reactions` rule says:
+    /// the later clock wins, a tie keeps what is there. Returns whether anything changed.
     pub fn react(
         &self,
         target: &str,
@@ -763,19 +763,32 @@ impl LocalStore {
             .reactions(target)?
             .into_iter()
             .find(|r| r.reactor_user_id == reactor);
-        if !crate::content::reaction_wins(clock, held.as_ref().map(|r| r.timestamp_ms)) {
-            return Ok(false);
-        }
-        match emoji {
-            Some(emoji) => self.store.upsert_reaction(&Reaction {
+        use construct_core::rule_state::reactions;
+        let held = held.map(|r| reactions::Row {
+            emoji: r.emoji,
+            timestamp_ms: r.timestamp_ms,
+        });
+        let incoming = match emoji {
+            Some(emoji) => reactions::Incoming::Add {
+                emoji: emoji.to_string(),
+            },
+            None => reactions::Incoming::Remove,
+        };
+        match reactions::apply(held.as_ref(), Some(&incoming), clock, target) {
+            reactions::Decision::Set {
+                emoji,
+                timestamp_ms,
+            } => self.store.upsert_reaction(&Reaction {
                 target_message_id: target.to_string(),
                 reactor_user_id: reactor.to_string(),
-                emoji: emoji.to_string(),
-                timestamp_ms: clock,
+                emoji,
+                timestamp_ms,
                 received_at: Some(now_ms()),
             })?,
-            None if held.is_some() => self.store.delete_reaction(target, reactor)?,
-            None => return Ok(false),
+            reactions::Decision::Clear => self.store.delete_reaction(target, reactor)?,
+            reactions::Decision::KeepExisting | reactions::Decision::DropInvalid => {
+                return Ok(false);
+            }
         }
         Ok(true)
     }

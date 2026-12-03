@@ -3296,11 +3296,9 @@ fn place_inbound(
             emoji,
             timestamp_ms,
         } => {
-            let clock = if timestamp_ms > 0 {
-                timestamp_ms
-            } else {
-                now_ms
-            };
+            // 0 is a peer from before the field: the time received stands in (the core's rule).
+            let clock =
+                construct_core::rule_state::reactions::normalize_timestamp(timestamp_ms, now_ms);
             match storage.react(&target, &author, emoji.as_deref(), clock) {
                 Ok(true) => Ok(changed(storage, &target)),
                 Ok(false) => Ok(None),
@@ -3550,6 +3548,40 @@ mod tests {
 
         place_inbound(&storage, Sender::Peer("bob"), "r5", react(None, 12), &[], 0).unwrap();
         assert_eq!(emojis(), ["❤️"]);
+    }
+
+    /// A peer from before the clock field sends 0; the time received stands in, so an earlier
+    /// timed reaction does not replace it. Mutation: keep 0 — the 400 one wins.
+    #[test]
+    fn a_reaction_without_a_clock_is_ordered_by_the_time_received() {
+        let storage = LocalStore::open_in_memory().unwrap();
+        text_from(&storage, "bob", "m1", "hi");
+        let react = |emoji: &str, timestamp_ms| crate::content::Content::Reaction {
+            target: "m1".into(),
+            emoji: Some(emoji.into()),
+            timestamp_ms,
+        };
+        place_inbound(
+            &storage,
+            Sender::Peer("bob"),
+            "r1",
+            react("👍", 0),
+            &[],
+            500,
+        )
+        .unwrap();
+        place_inbound(
+            &storage,
+            Sender::Peer("bob"),
+            "r2",
+            react("😂", 400),
+            &[],
+            600,
+        )
+        .unwrap();
+        let m = storage.message("m1").unwrap().unwrap();
+        let emojis: Vec<String> = m.reactions.into_iter().map(|r| r.emoji).collect();
+        assert_eq!(emojis, ["👍"]);
     }
 
     #[test]
