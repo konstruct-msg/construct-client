@@ -17,6 +17,8 @@ mod lock;
 mod messages;
 mod orchestrator;
 mod profile;
+#[cfg(test)]
+mod refused_token_stand;
 mod settings;
 mod stickers;
 mod tokens;
@@ -424,6 +426,10 @@ enum Inbox {
     TokenRefresh(TokenRefreshMsg),
     /// MessageStream got gRPC 16 — refresh the bearer, do not wipe keys.
     StreamAuthRequired,
+    /// A unary call got gRPC 16 for its token: sign in, and say whether a new token is in place.
+    RenewToken(tokio::sync::oneshot::Sender<bool>),
+    /// The device-key sign-in landed (`tokens::Reauth`).
+    Reauth(AuthMsg),
     /// An invite was redeemed; the person is added like any other.
     InviteAccepted {
         user_id: String,
@@ -462,6 +468,19 @@ pub fn spawn(cfg: ClientConfig, events: mpsc::UnboundedSender<ClientEvent>) -> C
     let client = Client::new(cfg, events, inbox_tx.clone());
     tokio::spawn(client.run(inbox_rx));
     ClientHandle { inbox: inbox_tx }
+}
+
+/// [`spawn`], and the client's own channel: the stand changes the token it holds.
+#[cfg(test)]
+fn spawn_for_stand(
+    cfg: ClientConfig,
+    events: mpsc::UnboundedSender<ClientEvent>,
+) -> (ClientHandle, GrpcClient) {
+    let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
+    let client = Client::new(cfg, events, inbox_tx.clone());
+    let grpc = client.grpc.clone();
+    tokio::spawn(client.run(inbox_rx));
+    (ClientHandle { inbox: inbox_tx }, grpc)
 }
 
 /// What is on disk: an encrypted session, a plaintext one, or none. Read before the client is
@@ -547,6 +566,8 @@ pub(crate) struct Client {
     pending_username: Option<String>,
     /// An approved link's key record and starting cursor, until there is a store to write them to.
     pending_link: Option<(Vec<u8>, Option<String>)>,
+    /// The device-key sign-in running, and who waits for it.
+    reauth: tokens::Reauth,
 }
 
 impl Client {
@@ -555,8 +576,14 @@ impl Client {
         events: mpsc::UnboundedSender<ClientEvent>,
         inbox: mpsc::UnboundedSender<Inbox>,
     ) -> Self {
+        let grpc = GrpcClient::new(&cfg.server_url);
+        let renew_to = inbox.clone();
+        grpc.set_renewal(Some(std::sync::Arc::new(move |answer| {
+            // The client gone, the answer is dropped and the call keeps its refusal.
+            let _ = renew_to.send(Inbox::RenewToken(answer));
+        })));
         Self {
-            grpc: GrpcClient::new(&cfg.server_url),
+            grpc,
             anonymous: GrpcClient::new_anonymous(&cfg.server_url),
             server_url: cfg.server_url,
             transport: cfg.transport,
@@ -592,6 +619,7 @@ impl Client {
             pending_link: None,
             pending_username: None,
             identity_secret: None,
+            reauth: Default::default(),
         }
     }
 
@@ -603,6 +631,8 @@ impl Client {
                 Inbox::Auth(msg) => self.apply_auth(msg),
                 Inbox::TokenRefresh(msg) => self.apply_token_refresh(msg),
                 Inbox::StreamAuthRequired => self.refresh_token_now(),
+                Inbox::RenewToken(answer) => self.renew_token(answer),
+                Inbox::Reauth(msg) => self.reauth_landed(msg),
                 Inbox::InviteAccepted { user_id, username } => self.add_contact(user_id, username),
                 Inbox::Recovery(state) => self.emit(ClientEvent::Recovery(state)),
                 Inbox::Wipe => self.logout(),
