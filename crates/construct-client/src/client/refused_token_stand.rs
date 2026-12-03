@@ -126,7 +126,10 @@ async fn a_refused_call_signs_in_with_the_device_key_and_goes_once_more() {
 
     // What the client does with it: its own channel, as every call it makes.
     grpc.set_token(Some(refused.clone()));
-    let renewed = get_sender_certificate(&grpc).await;
+    // Bounded: a renewal that never answers must fail the stand, not hang it.
+    let renewed = tokio::time::timeout(WAIT, get_sender_certificate(&grpc))
+        .await
+        .expect("the refused call was answered");
     let now = grpc.auth_headers().0.expect("still signed in");
 
     drop(client);

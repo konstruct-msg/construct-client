@@ -426,9 +426,9 @@ enum Inbox {
     TokenRefresh(TokenRefreshMsg),
     /// MessageStream got gRPC 16 — refresh the bearer, do not wipe keys.
     StreamAuthRequired,
-    /// A unary call got gRPC 16 for its token: sign in, and say whether a new token is in place.
-    RenewToken(tokio::sync::oneshot::Sender<bool>),
-    /// The device-key sign-in landed (`tokens::Reauth`).
+    /// A unary call got gRPC 16 for this token: renew it, and say whether another is in place.
+    RenewToken(String, tokio::sync::oneshot::Sender<bool>),
+    /// The device-key sign-in landed (`access_renewal::Renewal`).
     Reauth(AuthMsg),
     /// An invite was redeemed; the person is added like any other.
     InviteAccepted {
@@ -566,8 +566,10 @@ pub(crate) struct Client {
     pending_username: Option<String>,
     /// An approved link's key record and starting cursor, until there is a store to write them to.
     pending_link: Option<(Vec<u8>, Option<String>)>,
-    /// The device-key sign-in running, and who waits for it.
-    reauth: tokens::Reauth,
+    /// One device-key sign-in at a time, at most one a minute per route (the core's rule).
+    renewal: construct_core::rule_state::access_renewal::Renewal,
+    /// Refused calls waiting for the running sign-in.
+    renewal_waiters: Vec<tokio::sync::oneshot::Sender<bool>>,
 }
 
 impl Client {
@@ -578,9 +580,9 @@ impl Client {
     ) -> Self {
         let grpc = GrpcClient::new(&cfg.server_url);
         let renew_to = inbox.clone();
-        grpc.set_renewal(Some(std::sync::Arc::new(move |answer| {
+        grpc.set_renewal(Some(std::sync::Arc::new(move |refused, answer| {
             // The client gone, the answer is dropped and the call keeps its refusal.
-            let _ = renew_to.send(Inbox::RenewToken(answer));
+            let _ = renew_to.send(Inbox::RenewToken(refused, answer));
         })));
         Self {
             grpc,
@@ -619,7 +621,8 @@ impl Client {
             pending_link: None,
             pending_username: None,
             identity_secret: None,
-            reauth: Default::default(),
+            renewal: Default::default(),
+            renewal_waiters: Vec::new(),
         }
     }
 
@@ -631,7 +634,7 @@ impl Client {
                 Inbox::Auth(msg) => self.apply_auth(msg),
                 Inbox::TokenRefresh(msg) => self.apply_token_refresh(msg),
                 Inbox::StreamAuthRequired => self.refresh_token_now(),
-                Inbox::RenewToken(answer) => self.renew_token(answer),
+                Inbox::RenewToken(refused, answer) => self.renew_token(refused, answer),
                 Inbox::Reauth(msg) => self.reauth_landed(msg),
                 Inbox::InviteAccepted { user_id, username } => self.add_contact(user_id, username),
                 Inbox::Recovery(state) => self.emit(ClientEvent::Recovery(state)),
