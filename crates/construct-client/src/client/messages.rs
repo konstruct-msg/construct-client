@@ -58,23 +58,17 @@ impl Client {
         );
     }
 
-    /// Our reaction on a message, or none when `emoji` is the one we have there already.
+    /// A tap on `emoji` on a message: ours set to it, or taken off when it is the one we have
+    /// there already (the core's `reactions` rule). Nothing goes when `emoji` is not one emoji —
+    /// until the rule this sent whatever the screens gave it.
     pub(super) fn react(&self, message_id: String, emoji: String) {
         let Some(message) = self.held(&message_id) else {
             return;
         };
-        let ours = message
-            .reactions
-            .iter()
-            .any(|r| r.reactor_id == self.user_id && r.emoji == emoji);
-        self.send_action(
-            message.peer_id,
-            Content::Reaction {
-                target: message_id,
-                emoji: (!ours).then_some(emoji),
-                timestamp_ms: now_ms(),
-            },
-        );
+        let Some(content) = reaction_tap(&message, &self.user_id, &emoji, now_ms()) else {
+            return tracing::info!("reaction not sent: not one emoji");
+        };
+        self.send_action(message.peer_id, content);
     }
 
     /// Delete a message here, and tell the screens.
@@ -243,4 +237,58 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// What a tap on `emoji` on `message` sends, `me` reacting at `now_ms`: the core's `reactions` rule
+/// over the reaction `me` holds there.
+fn reaction_tap(message: &StoredMessage, me: &str, emoji: &str, now_ms: i64) -> Option<Content> {
+    use construct_core::rule_state::reactions;
+    let ours = message
+        .reactions
+        .iter()
+        .find(|r| r.reactor_id == me)
+        .map(|r| r.emoji.as_str());
+    let plan = reactions::send_plan(&message.id, ours, emoji, now_ms)?;
+    Some(Content::Reaction {
+        target: plan.target_message_id,
+        emoji: match plan.incoming {
+            reactions::Incoming::Add { emoji } => Some(emoji),
+            reactions::Incoming::Remove => None,
+        },
+        timestamp_ms: plan.timestamp_ms,
+    })
+}
+
+#[cfg(test)]
+mod reaction_tests {
+    use super::*;
+    use crate::local_store::StoredReaction;
+
+    /// Our reaction is the one taken off by a second tap — not the peer's same emoji. Mutations
+    /// that redden it: look for ours by anything but our id; send without the rule.
+    #[test]
+    fn a_tap_on_our_emoji_takes_it_off_and_text_sends_nothing() {
+        let held = |reactor: &str| StoredMessage {
+            id: "m1".into(),
+            reactions: vec![StoredReaction {
+                reactor_id: reactor.into(),
+                emoji: "👍".into(),
+            }],
+            ..Default::default()
+        };
+        let sent = |message: &StoredMessage, emoji: &str| reaction_tap(message, "me", emoji, 9);
+        let add = Some(Content::Reaction {
+            target: "m1".into(),
+            emoji: Some("👍".into()),
+            timestamp_ms: 9,
+        });
+        let remove = Some(Content::Reaction {
+            target: "m1".into(),
+            emoji: None,
+            timestamp_ms: 9,
+        });
+        assert_eq!(sent(&held("me"), "👍"), remove);
+        assert_eq!(sent(&held("bob"), "👍"), add, "bob's 👍 is not ours");
+        assert_eq!(sent(&held("me"), "ж"), None);
+    }
 }

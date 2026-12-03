@@ -3,10 +3,11 @@
 //!
 //! Until this module the receive path read only `MessageContent.text` and showed anything else
 //! as its bytes taken for UTF-8 — an iOS edit or reaction became a new bubble of garbage. The
-//! rules here are iOS's (`MessageRouter`, `ReactionReducer`), since the core decides none of
-//! them: an edit is applied only by the author of the message, a reaction is the reactor's
-//! latest by its own clock, a delete is never sent by any client and is not applied.
+//! rules here are iOS's (`MessageRouter`): an edit is applied only by the author of the message, a
+//! delete is never sent by any client and is not applied. What a reaction may be, and which of two
+//! wins, is the core's `reactions` rule, the same on iOS and Android (construct-docs todo 378).
 
+use construct_core::rule_state::reactions;
 use prost::Message;
 
 use crate::proto::messaging::v1::{
@@ -57,10 +58,6 @@ pub enum Content {
     Delete,
 }
 
-/// Longest reaction iOS accepts, in UTF-8 bytes (`ReactionReducer`).
-const MAX_EMOJI_BYTES: usize = 32;
-/// Longest message id iOS accepts as a reaction target.
-const MAX_TARGET_LEN: usize = 64;
 /// The sender's preview of a quote, as the proto bounds it.
 pub const QUOTE_PREVIEW_CHARS: usize = 200;
 
@@ -121,10 +118,11 @@ pub fn parse(payload: &[u8]) -> Option<Content> {
         }
         C::Reaction(reaction) => {
             let target = target(&reaction.target_message_id)?;
-            let emoji = match ReactionAction::try_from(reaction.action) {
-                Ok(ReactionAction::Remove) => None,
-                Ok(ReactionAction::Add) if valid_emoji(&reaction.emoji) => Some(reaction.emoji),
-                _ => return None,
+            // Until the core's rule this took any non-ASCII text up to 32 bytes as an emoji —
+            // "😀😀", a letter "ж" — which the phones drop.
+            let emoji = match reactions::incoming(reaction.action, &reaction.emoji)? {
+                reactions::Incoming::Add { emoji } => Some(emoji),
+                reactions::Incoming::Remove => None,
             };
             Content::Reaction {
                 target,
@@ -167,19 +165,10 @@ fn quote(quoted: QuotedMessage) -> Option<Quote> {
     })
 }
 
-/// A message id another message points at, as ids are kept here: lower case. iOS writes upper.
+/// A message id another message points at, as ids are kept here: trimmed, lower case. iOS writes
+/// upper. The reaction rule's form, so a quote and a reaction name a row the same way.
 fn target(id: &str) -> Option<String> {
-    let id = id.trim();
-    (!id.is_empty() && id.len() <= MAX_TARGET_LEN).then(|| id.to_lowercase())
-}
-
-/// A reaction is one short emoji, not text.
-fn valid_emoji(emoji: &str) -> bool {
-    !emoji.is_empty()
-        && emoji.len() <= MAX_EMOJI_BYTES
-        && !emoji
-            .chars()
-            .any(|c| c.is_ascii() || c.is_control() || c.is_whitespace())
+    reactions::target_id(id)
 }
 
 /// The `MessageContent` bytes of what this client sends: a message, an edit or a reaction, as
@@ -228,12 +217,6 @@ pub fn encode(content: &Content) -> Vec<u8> {
         ..Default::default()
     }
     .encode_to_vec()
-}
-
-/// Whether a reaction with clock `incoming` replaces one held with clock `held`: strictly newer
-/// only, so a tie keeps what is there and a redelivery changes nothing (iOS `ReactionReducer`).
-pub fn reaction_wins(incoming: i64, held: Option<i64>) -> bool {
-    held.is_none_or(|held| incoming > held)
 }
 
 /// What the screens show of one file a message carries, before it is fetched. No key, no
@@ -471,9 +454,18 @@ mod tests {
                 timestamp_ms: 42
             })
         );
-        // Text is not a reaction, nor is a reaction without an action.
+        // Text is not a reaction. One without an action is an add when it carries an emoji, as
+        // the phones read it (the core's rule), and nothing when it does not.
         assert_eq!(parse(&reaction("lol", ReactionAction::Add)), None);
-        assert_eq!(parse(&reaction("👍", ReactionAction::Unspecified)), None);
+        assert_eq!(
+            parse(&reaction("👍", ReactionAction::Unspecified)),
+            Some(Content::Reaction {
+                target: "m1".into(),
+                emoji: Some("👍".into()),
+                timestamp_ms: 42
+            })
+        );
+        assert_eq!(parse(&reaction("", ReactionAction::Unspecified)), None);
     }
 
     #[test]
@@ -536,12 +528,29 @@ mod tests {
         }
     }
 
+    /// What the phones drop is dropped here too: two emoji, a letter, a bare digit. Mutation:
+    /// read the reaction without the core's rule — this reddens.
     #[test]
-    fn a_tie_keeps_the_reaction_held() {
-        assert!(reaction_wins(5, None));
-        assert!(reaction_wins(6, Some(5)));
-        assert!(!reaction_wins(5, Some(5)));
-        assert!(!reaction_wins(4, Some(5)));
+    fn a_reaction_that_is_not_one_emoji_is_dropped() {
+        let reaction = |emoji: &str| {
+            bytes(message_content::Content::Reaction(ReactionMessage {
+                target_message_id: "M1".into(),
+                emoji: emoji.into(),
+                action: ReactionAction::Add as i32,
+                timestamp_ms: 5,
+            }))
+        };
+        for bad in ["😀😀", "ж", "3", "H"] {
+            assert_eq!(parse(&reaction(bad)), None, "{bad}");
+        }
+        assert_eq!(
+            parse(&reaction("❤️")),
+            Some(Content::Reaction {
+                target: "m1".into(),
+                emoji: Some("❤️".into()),
+                timestamp_ms: 5,
+            })
+        );
     }
 
     fn item(media_id: &str, key: &[u8], filename: Option<&str>) -> MediaMessage {
