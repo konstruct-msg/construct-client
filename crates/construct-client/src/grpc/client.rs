@@ -22,9 +22,10 @@ pub(crate) type H2SendReq = h2::client::SendRequest<Bytes>;
 /// The longest a unary call may take, connecting included.
 const UNARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How a call whose token the server refused asks for a new one: the client's sign-in with the
-/// device key. The answer is whether a token from that sign-in is now in place.
-pub(crate) type RenewToken = Arc<dyn Fn(tokio::sync::oneshot::Sender<bool>) + Send + Sync>;
+/// How a call whose token the server refused asks for a new one: the refused token, to the client,
+/// which decides with the core's `access_renewal` whether to sign in with the device key. The
+/// answer is whether a token other than the refused one is now in place.
+pub(crate) type RenewToken = Arc<dyn Fn(String, tokio::sync::oneshot::Sender<bool>) + Send + Sync>;
 
 struct Inner {
     host: String,
@@ -88,19 +89,13 @@ impl GrpcClient {
         self.inner.token.read().expect("token lock").clone()
     }
 
-    /// After the server refused `refused`: whether a token from a sign-in is in place now. One
-    /// already there (another call's sign-in replaced it meanwhile) counts without asking again.
-    async fn renewed_after(&self, refused: &str) -> bool {
-        match self.token() {
-            Some(now) if now != refused => return true,
-            None => return false,
-            Some(_) => {}
-        }
+    /// After the server refused `refused`: whether a token other than it is in place now.
+    async fn renewed_after(&self, refused: String) -> bool {
         let Some(renew) = self.inner.renew.read().expect("renew lock").clone() else {
             return false;
         };
         let (answer, answered) = tokio::sync::oneshot::channel();
-        renew(answer);
+        renew(refused, answer);
         answered.await.unwrap_or(false)
     }
 
@@ -170,7 +165,7 @@ impl GrpcClient {
             path,
             self.token(),
             || self.unary_retrying(path, request_bytes),
-            |refused| async move { self.renewed_after(&refused).await },
+            |refused| self.renewed_after(refused),
         )
         .await;
         let lane = self.inner.lane;
@@ -254,8 +249,9 @@ impl GrpcClient {
 /// refusal led to the sign-in, and a refused send stayed refused until the stream reconnected.
 /// **Canon:** Android `AuthSessionManager.withAuthRetry`, iOS `GRPCCallExecutor.handleAuthRetry`.
 ///
-/// Not for a call that carried no token, and not for the sign-in itself: it is how a new token
-/// is got, and asking it for one would wait on itself. A failed sign-in returns the refusal.
+/// Whether to renew is the core's `access_renewal::after_call_failure`: a refusal of the token the
+/// call carried, once, never for the sign-in itself (it is how a new token is got, and asking it
+/// for one would wait on itself). A failed or held renewal returns the refusal.
 async fn renewing<T, C, CF, R, RF>(
     path: &str,
     sent: Option<String>,
@@ -268,16 +264,32 @@ where
     R: FnOnce(String) -> RF,
     RF: std::future::Future<Output = bool>,
 {
-    match call().await {
-        Err(e) if e.is_unauthenticated() && path != paths::AUTH_AUTHENTICATE => {
-            let Some(refused) = sent else { return Err(e) };
+    use construct_core::rule_state::access_renewal::{
+        AfterCallFailure, CallFailure, after_call_failure,
+    };
+    use construct_core::rule_state::send_failure::SendError;
+    let e = match call().await {
+        Err(e) => e,
+        ok => return ok,
+    };
+    let failure = CallFailure {
+        status: match e.as_send_error() {
+            SendError::NoAnswer => None,
+            SendError::Status(code) => Some(code),
+        },
+        carried_token: sent.is_some(),
+        is_sign_in: path == paths::AUTH_AUTHENTICATE,
+        retried: false,
+    };
+    match (after_call_failure(failure), sent) {
+        (AfterCallFailure::RenewThenRetry, Some(refused)) => {
             if renewed_after(refused).await {
                 call().await
             } else {
                 Err(e)
             }
         }
-        other => other,
+        _ => Err(e),
     }
 }
 

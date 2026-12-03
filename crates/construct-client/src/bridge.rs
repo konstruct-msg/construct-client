@@ -58,45 +58,22 @@ pub enum TokenRefreshMsg {
     Due { expires_at: i64 },
 }
 
-/// How long until the token should be renewed: five minutes before it expires, now if past that.
-pub fn renewal_delay_secs(expires_at: i64, now: i64) -> u64 {
-    const RENEW_AHEAD_SECS: i64 = 5 * 60;
-    (expires_at.saturating_sub(RENEW_AHEAD_SECS) - now).max(0) as u64
-}
-
-/// Spawn a timer that says the access token is due, [`renewal_delay_secs`] from now.
+/// Spawn a timer that says the token expiring at `expires_at` is due, `in_secs` from now: when
+/// the core's `access_renewal` says (`renew_in_secs`, or `next_renewal_in_secs` after a sign-in).
 ///
 /// Sends at most one `TokenRefreshMsg` per lifetime; the app starts a new timer after each
-/// sign-in with the new `expires_at`.
-pub fn spawn_token_refresh(expires_at: i64) -> mpsc::Receiver<TokenRefreshMsg> {
+/// sign-in.
+pub fn spawn_token_refresh(expires_at: i64, in_secs: u64) -> mpsc::Receiver<TokenRefreshMsg> {
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
-        let delay = renewal_delay_secs(expires_at, now_unix_secs());
-        tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
+        tokio::time::sleep(tokio::time::Duration::from_secs(in_secs)).await;
         let _ = tx.send(TokenRefreshMsg::Due { expires_at }).await;
     });
     rx
 }
 
-fn now_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-
 #[cfg(test)]
 mod renewal_tests {
-    use super::renewal_delay_secs;
-
-    /// Mutation: renew at expiry, or never when past it — this reddens.
-    #[test]
-    fn renewal_is_five_minutes_early_and_at_once_when_late() {
-        assert_eq!(renewal_delay_secs(10_000 + 3_600, 10_000), 3_600 - 300);
-        assert_eq!(renewal_delay_secs(10_000 + 200, 10_000), 0);
-        assert_eq!(renewal_delay_secs(9_000, 10_000), 0);
-    }
-
     /// Nothing calls `RefreshToken`: a renewal is the device's sign-in. Server #202 refuses every
     /// refresh token, and the step after it removes the RPC — a call left anywhere would then get
     /// UNIMPLEMENTED, which nothing reads as "sign in" (vault
