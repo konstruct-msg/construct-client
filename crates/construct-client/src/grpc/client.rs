@@ -13,6 +13,7 @@ use tracing::debug;
 use super::connection::{H2Session, connect_h2, connect_h2c};
 use super::error::GrpcError;
 use super::framing::{decode_frame, encode_frame};
+use super::paths;
 use super::route::{self, Route};
 use construct_core::rule_state::transport_route::Lane;
 
@@ -20,6 +21,10 @@ pub(crate) type H2SendReq = h2::client::SendRequest<Bytes>;
 
 /// The longest a unary call may take, connecting included.
 const UNARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How a call whose token the server refused asks for a new one: the client's sign-in with the
+/// device key. The answer is whether a token from that sign-in is now in place.
+pub(crate) type RenewToken = Arc<dyn Fn(tokio::sync::oneshot::Sender<bool>) + Send + Sync>;
 
 struct Inner {
     host: String,
@@ -30,6 +35,7 @@ struct Inner {
     session: RwLock<Option<(H2Session, u64)>>,
     token: std::sync::RwLock<Option<String>>,
     device_id: std::sync::RwLock<Option<String>>,
+    renew: std::sync::RwLock<Option<RenewToken>>,
 }
 
 /// Shared gRPC-over-H2 client. Clone is cheap (`Arc`).
@@ -60,6 +66,7 @@ impl GrpcClient {
                 session: RwLock::new(None),
                 token: std::sync::RwLock::new(None),
                 device_id: std::sync::RwLock::new(None),
+                renew: std::sync::RwLock::new(None),
             }),
         }
     }
@@ -70,6 +77,31 @@ impl GrpcClient {
 
     pub fn set_device_id(&self, device_id: Option<String>) {
         *self.inner.device_id.write().expect("device_id lock") = device_id;
+    }
+
+    /// Where a refused call asks for a sign-in: the client, which owns the session and its keys.
+    pub(crate) fn set_renewal(&self, renew: Option<RenewToken>) {
+        *self.inner.renew.write().expect("renew lock") = renew;
+    }
+
+    fn token(&self) -> Option<String> {
+        self.inner.token.read().expect("token lock").clone()
+    }
+
+    /// After the server refused `refused`: whether a token from a sign-in is in place now. One
+    /// already there (another call's sign-in replaced it meanwhile) counts without asking again.
+    async fn renewed_after(&self, refused: &str) -> bool {
+        match self.token() {
+            Some(now) if now != refused => return true,
+            None => return false,
+            Some(_) => {}
+        }
+        let Some(renew) = self.inner.renew.read().expect("renew lock").clone() else {
+            return false;
+        };
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        renew(answer);
+        answered.await.unwrap_or(false)
     }
 
     pub fn authority(&self) -> String {
@@ -130,10 +162,17 @@ impl GrpcClient {
     }
 
     /// Unary gRPC call. `path` is `/package.Service/Method`.
-    /// One retry after a transport error (new session); auth errors are not retried.
+    /// One retry after a transport error (new session), and one after the server refused the
+    /// token the call carried and a sign-in with the device key replaced it ([`renewing`]).
     pub async fn unary(&self, path: &str, request_bytes: &[u8]) -> Result<Vec<u8>, GrpcError> {
         let since = route::disruptions();
-        let result = self.unary_retrying(path, request_bytes).await;
+        let result = renewing(
+            path,
+            self.token(),
+            || self.unary_retrying(path, request_bytes),
+            |refused| async move { self.renewed_after(&refused).await },
+        )
+        .await;
         let lane = self.inner.lane;
         match &result {
             Ok(_) => route::report(route::Report::RpcSucceeded { lane }, since),
@@ -205,6 +244,40 @@ impl GrpcClient {
             self.inner.token.read().expect("token lock").clone(),
             self.inner.device_id.read().expect("device_id lock").clone(),
         )
+    }
+}
+
+/// A call, and when the server refused the token it carried, the same call once more after a
+/// sign-in with the device key put a new one in place. A token the server refuses while the client
+/// still holds it as valid is how server #202 broke every client (vault
+/// decisions/access-renews-by-device-signature.md, "Выкат 2026-12-02"); here only the stream's
+/// refusal led to the sign-in, and a refused send stayed refused until the stream reconnected.
+/// **Canon:** Android `AuthSessionManager.withAuthRetry`, iOS `GRPCCallExecutor.handleAuthRetry`.
+///
+/// Not for a call that carried no token, and not for the sign-in itself: it is how a new token
+/// is got, and asking it for one would wait on itself. A failed sign-in returns the refusal.
+async fn renewing<T, C, CF, R, RF>(
+    path: &str,
+    sent: Option<String>,
+    call: C,
+    renewed_after: R,
+) -> Result<T, GrpcError>
+where
+    C: Fn() -> CF,
+    CF: std::future::Future<Output = Result<T, GrpcError>>,
+    R: FnOnce(String) -> RF,
+    RF: std::future::Future<Output = bool>,
+{
+    match call().await {
+        Err(e) if e.is_unauthenticated() && path != paths::AUTH_AUTHENTICATE => {
+            let Some(refused) = sent else { return Err(e) };
+            if renewed_after(refused).await {
+                call().await
+            } else {
+                Err(e)
+            }
+        }
+        other => other,
     }
 }
 
@@ -400,6 +473,99 @@ mod tests {
             construct_core::rule_state::device_refusal::Refusal::Unspecified,
             "the text alone"
         );
+    }
+
+    /// A call the server refused for its token goes again once a sign-in replaced the token, with
+    /// the new one; a failed sign-in, a call without a token and the sign-in itself return the
+    /// refusal. Mutations that redden it: no second call, the second call without asking, asking
+    /// for a token-less call, asking from the sign-in.
+    #[tokio::test]
+    async fn a_refused_token_is_replaced_by_a_sign_in_and_the_call_goes_once_more() {
+        use std::sync::Mutex;
+        const SEND: &str = "/shared.proto.services.v1.MessagingService/SendMessage";
+        // The server: refuses "old", takes "new".
+        let held = Mutex::new("old".to_string());
+        let calls = Mutex::new(Vec::new());
+        let call = || async {
+            let token = held.lock().unwrap().clone();
+            calls.lock().unwrap().push(token.clone());
+            if token == "new" {
+                Ok(token)
+            } else {
+                Err(GrpcError::unauthenticated("Invalid or expired token"))
+            }
+        };
+        let asked = Mutex::new(Vec::new());
+        let sign_in = |works: bool| {
+            let (held, asked) = (&held, &asked);
+            move |refused: String| async move {
+                asked.lock().unwrap().push(refused);
+                if works {
+                    *held.lock().unwrap() = "new".into();
+                }
+                works
+            }
+        };
+
+        assert_eq!(
+            renewing(SEND, Some("old".into()), call, sign_in(true))
+                .await
+                .unwrap(),
+            "new"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["old", "new"]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["old"],
+            "asked for the token that was refused"
+        );
+
+        for (path, sent, works) in [
+            (SEND, Some("old".to_string()), false),
+            (SEND, None, true),
+            (paths::AUTH_AUTHENTICATE, Some("old".to_string()), true),
+        ] {
+            *held.lock().unwrap() = "old".into();
+            calls.lock().unwrap().clear();
+            asked.lock().unwrap().clear();
+            let e = renewing(path, sent.clone(), call, sign_in(works))
+                .await
+                .unwrap_err();
+            assert!(
+                e.is_unauthenticated(),
+                "{path} {sent:?}: the refusal comes back"
+            );
+            assert_eq!(
+                calls.lock().unwrap().len(),
+                1,
+                "{path} {sent:?}: called once"
+            );
+            if sent.is_none() || path == paths::AUTH_AUTHENTICATE {
+                assert!(
+                    asked.lock().unwrap().is_empty(),
+                    "{path} {sent:?}: no sign-in asked"
+                );
+            }
+        }
+    }
+
+    /// Another error is not a reason to sign in.
+    #[tokio::test]
+    async fn only_a_refused_token_asks_for_a_sign_in() {
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let e = renewing(
+            "/x",
+            Some("old".into()),
+            || async { Err::<(), _>(GrpcError::permission_denied("no")) },
+            |_| async {
+                asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!e.is_unauthenticated());
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

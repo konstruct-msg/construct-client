@@ -53,8 +53,9 @@ pub enum TokenRefreshMsg {
     /// (vault decisions/access-renews-by-device-signature.md): until 2026-12-02 this presented
     /// one to `RefreshToken`, which server #202 refuses, so every renewal was a refusal and then
     /// the sign-in — and with the RPC removed it would be `UNIMPLEMENTED`, which nothing read
-    /// as "sign in".
-    Due,
+    /// as "sign in". `expires_at` names the token the timer was set for: a sign-in since then
+    /// set its own timer, and this one is for a token already replaced.
+    Due { expires_at: i64 },
 }
 
 /// How long until the token should be renewed: five minutes before it expires, now if past that.
@@ -72,7 +73,7 @@ pub fn spawn_token_refresh(expires_at: i64) -> mpsc::Receiver<TokenRefreshMsg> {
     tokio::spawn(async move {
         let delay = renewal_delay_secs(expires_at, now_unix_secs());
         tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
-        let _ = tx.send(TokenRefreshMsg::Due).await;
+        let _ = tx.send(TokenRefreshMsg::Due { expires_at }).await;
     });
     rx
 }
