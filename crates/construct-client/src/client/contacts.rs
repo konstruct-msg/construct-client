@@ -24,7 +24,7 @@ impl Client {
     /// / `ContactAdded` / `ContactSearchError`.
     pub(super) fn find_contact(&self, raw: &str) {
         let raw = raw.trim();
-        if crate::invite::looks_like_invite(raw) {
+        if looks_like_invite(raw) {
             return match self.redeem_invite(raw) {
                 Ok(()) => self.emit(ClientEvent::SearchStarted(FindStarted::InviteRedemption)),
                 Err(e) => self.emit(ClientEvent::ContactSearchError(e)),
@@ -54,14 +54,10 @@ impl Client {
     }
 
     fn redeem_invite(&self, raw: &str) -> Result<(), String> {
-        let invite = crate::invite::parse_invite(raw).map_err(|e| format!("Bad invite: {e:#}"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        if invite.is_expired(now) {
-            return Err("Invite expired".into());
-        }
+        let invite = construct_core::invite::parse(raw).map_err(|e| format!("Bad invite: {e}"))?;
+        invite
+            .check_time(now_secs())
+            .map_err(|e| format!("Invite: {e}"))?;
         let inbox = self.inbox.clone();
         let events = self.events.clone();
         let grpc = self.grpc.clone();
@@ -71,6 +67,14 @@ impl Client {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| invite.uuid[..8.min(invite.uuid.len())].to_string());
         tokio::spawn(async move {
+            // The redeem's trust root is here, not at the server (iOS and Android
+            // `InviteVerifier`): the inviter's device keys, checked by the core against the
+            // invite — its life, the device it names, the signature over the address. The server's
+            // AcceptInvite only burns the jti. Until 0.88 this client trusted the server's word.
+            if let Err(e) = verify_invite(&grpc, &invite).await {
+                let _ = events.send(ClientEvent::ContactSearchError(format!("Invite: {e}")));
+                return;
+            }
             match crate::grpc::accept_invite(&grpc, &invite).await {
                 Ok(accepted) => {
                     let _ = inbox.send(Inbox::InviteAccepted {
@@ -311,5 +315,54 @@ mod tests {
             events.try_recv(),
             Ok(ClientEvent::ContactRemoved { ref peer_id }) if peer_id == "alice"
         ));
+    }
+}
+
+/// Whether `raw` is meant as an invite (a link, or a code the core reads), and not a username.
+fn looks_like_invite(raw: &str) -> bool {
+    let t = raw.trim();
+    t.contains("invite=")
+        || t.starts_with("konstruct://")
+        || t.contains("konstruct.cc/add")
+        || construct_core::invite::parse(t).is_ok()
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The inviter's device as the server serves it, checked by the core against the invite.
+/// `get_pre_key_bundles` already leaves out a bundle whose device id does not derive from its
+/// identity key; `verify` checks the invite's device against it again.
+async fn verify_invite(
+    grpc: &crate::grpc::GrpcClient,
+    invite: &construct_core::invite::Invite,
+) -> Result<(), String> {
+    let bundles =
+        crate::grpc::get_pre_key_bundles(grpc, &invite.uuid, vec![invite.device_id.clone()], false)
+            .await
+            .map_err(|e| format!("could not fetch the inviter's keys: {e}"))?;
+    let device = bundles
+        .bundles
+        .iter()
+        .find(|b| b.device_id == invite.device_id)
+        .ok_or("the inviter's device is not on the server")?;
+    let x3dh = &device.bundle.x3dh;
+    invite
+        .verify(&x3dh.verifying_key, &x3dh.identity_public, now_secs())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::looks_like_invite;
+
+    #[test]
+    fn links_are_invites_and_names_are_not() {
+        assert!(looks_like_invite("https://konstruct.cc/add?invite=Q0l2MQ"));
+        assert!(looks_like_invite("konstruct://add?invite=abc"));
+        assert!(!looks_like_invite("hardwax"));
     }
 }

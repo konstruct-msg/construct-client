@@ -314,26 +314,25 @@ pub fn sealed_tag(
     construct_core::crypto::privacy_pass::pp_seal_token_bytes(tag, server_key).ok()
 }
 
-/// Our key as a contact card (content type 27): the key and its generation (iOS
-/// `ContactCardPayload`). No account address — this client does not hold one yet; iOS sends the
-/// key alone in that case too.
+/// Our key as a contact card (content type 27): the key and its generation, written by the core
+/// (`construct_core::contact_card`, 0.88). No account address — this client does not hold one
+/// yet; iOS sends the key alone in that case too.
 pub fn own_card(state: &IntakeKeyState) -> Vec<u8> {
-    use prost::Message;
-    crate::proto::core::v1::ContactCard {
-        intake_key: state.key.clone().into(),
+    construct_core::contact_card::ContactCard {
+        intake_key: Some(state.key.clone()),
+        account_address: None,
         intake_generation: state.generation,
-        ..Default::default()
     }
-    .encode_to_vec()
+    .encode()
 }
 
-/// The key a contact card carries.
+/// The key a contact card carries, read by the core: a key that is not 32 bytes is no key, and a
+/// bare 32-byte key from a build before the card reads as one.
 pub fn card_key(payload: &[u8]) -> Option<IntakeKeyState> {
-    use prost::Message;
-    let card = crate::proto::core::v1::ContactCard::decode(payload).ok()?;
-    (!card.intake_key.is_empty()).then(|| IntakeKeyState {
+    let card = construct_core::contact_card::ContactCard::read(payload)?;
+    card.intake_key.map(|key| IntakeKeyState {
         generation: card.intake_generation,
-        key: card.intake_key.to_vec(),
+        key,
     })
 }
 

@@ -367,7 +367,7 @@ impl LocalStore {
     pub fn apply_profile(
         &self,
         sender: &str,
-        profile: &crate::profile::ProfileShare,
+        profile: &crate::profile::SharedProfile,
         now_ms: i64,
     ) -> Result<Option<crate::profile::AvatarAction>> {
         use crate::profile::AvatarAction;
@@ -385,8 +385,9 @@ impl LocalStore {
             i64::try_from(profile.edited_at_ms).unwrap_or(i64::MAX),
         )?;
         match &action {
-            AvatarAction::Download(r) => {
-                self.store.set_pending_avatar(sender, &r.stored(), now_ms)?;
+            AvatarAction::Download { avatar } => {
+                self.store
+                    .set_pending_avatar(sender, &avatar.encode(), now_ms)?;
             }
             AvatarAction::Clear => {
                 self.store.set_contact_avatar(sender, None, None, None)?;
@@ -1446,9 +1447,9 @@ mod tests {
     fn profile(
         name: &str,
         at: u64,
-        avatar: crate::profile::Avatar,
-    ) -> crate::profile::ProfileShare {
-        crate::profile::ProfileShare {
+        avatar: crate::profile::ProfileAvatar,
+    ) -> crate::profile::SharedProfile {
+        crate::profile::SharedProfile {
             display_name: name.into(),
             edited_at_ms: at,
             avatar,
@@ -1475,7 +1476,7 @@ mod tests {
 
     #[test]
     fn a_shared_profile_names_a_held_person_and_only_when_newer() {
-        use crate::profile::{Avatar, AvatarAction};
+        use crate::profile::{AvatarAction, ProfileAvatar as Avatar};
         let s = LocalStore::open_in_memory().unwrap();
         let bob = "550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(
@@ -1487,14 +1488,26 @@ mod tests {
         held(&s, bob);
         let name = |s: &LocalStore| s.get_contact_by_id(bob).unwrap().unwrap().display_name;
         assert_eq!(
-            s.apply_profile(bob, &profile("Bob", 5, Avatar::Set(avatar_ref("a1"))), 1)
-                .unwrap(),
-            Some(AvatarAction::Download(avatar_ref("a1")))
+            s.apply_profile(
+                bob,
+                &profile(
+                    "Bob",
+                    5,
+                    Avatar::Set {
+                        avatar: avatar_ref("a1")
+                    }
+                ),
+                1
+            )
+            .unwrap(),
+            Some(AvatarAction::Download {
+                avatar: avatar_ref("a1")
+            })
         );
         assert_eq!(name(&s), "Bob");
         assert_eq!(
             s.pending_avatar(bob).unwrap().unwrap().0,
-            avatar_ref("a1").stored()
+            avatar_ref("a1").encode()
         );
         assert_eq!(
             s.apply_profile(bob, &profile("Old", 5, Avatar::Removed), 2)
@@ -1515,19 +1528,39 @@ mod tests {
 
     #[test]
     fn a_downloaded_avatar_counts_only_if_it_is_still_the_one_named() {
-        use crate::profile::Avatar;
+        use crate::profile::ProfileAvatar as Avatar;
         let s = LocalStore::open_in_memory().unwrap();
         held(&s, "bob");
-        s.apply_profile("bob", &profile("Bob", 1, Avatar::Set(avatar_ref("a1"))), 1)
-            .unwrap();
-        s.apply_profile("bob", &profile("Bob", 2, Avatar::Set(avatar_ref("a2"))), 1)
-            .unwrap();
+        s.apply_profile(
+            "bob",
+            &profile(
+                "Bob",
+                1,
+                Avatar::Set {
+                    avatar: avatar_ref("a1"),
+                },
+            ),
+            1,
+        )
+        .unwrap();
+        s.apply_profile(
+            "bob",
+            &profile(
+                "Bob",
+                2,
+                Avatar::Set {
+                    avatar: avatar_ref("a2"),
+                },
+            ),
+            1,
+        )
+        .unwrap();
         assert!(
-            !s.complete_pending_avatar("bob", &avatar_ref("a1").stored(), b"old")
+            !s.complete_pending_avatar("bob", &avatar_ref("a1").encode(), b"old")
                 .unwrap()
         );
         assert!(
-            s.complete_pending_avatar("bob", &avatar_ref("a2").stored(), b"new")
+            s.complete_pending_avatar("bob", &avatar_ref("a2").encode(), b"new")
                 .unwrap()
         );
         let bob = s.get_contact_by_id("bob").unwrap().unwrap();

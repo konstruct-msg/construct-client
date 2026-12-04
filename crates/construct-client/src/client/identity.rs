@@ -81,13 +81,12 @@ impl Client {
                     .into(),
             )));
         };
-        let ttl = crate::invite::QR_TTL_SECONDS;
-        let result = crate::invite::mint(
+        let ttl = construct_core::invite::QR_TTL_SECONDS;
+        let result = mint_invite(
             &self.user_id,
             &self.device_id,
             &self.server_url,
             signing_key_hex,
-            None,
             ttl,
             &address,
         )
@@ -100,9 +99,8 @@ impl Client {
             if let Some(Err(e)) = journal {
                 tracing::warn!("invite not kept for revoking: {e}");
             }
-            invite.https_link()
-        })
-        .map_err(|e| format!("{e:#}"));
+            invite.link().map_err(|e| e.to_string())
+        });
         self.emit(ClientEvent::InviteMinted(result));
     }
 
@@ -156,6 +154,35 @@ impl Client {
             }
         });
     }
+}
+
+/// An invite from this device: drafted by the core (`invite::draft`: a fresh jti, the normalised
+/// server, every field checked), signed with the device key over the core's canonical string, and
+/// handed out only once the core checks that signature (`Invite::signed`).
+fn mint_invite(
+    user_id: &str,
+    device_id: &str,
+    server: &str,
+    signing_key_hex: &str,
+    ttl: u32,
+    address: &[u8],
+) -> Result<construct_core::invite::Invite, String> {
+    use ed25519_dalek::Signer as _;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let draft = construct_core::invite::draft(user_id, device_id, server, None, ttl, address, now)
+        .map_err(|e| e.to_string())?;
+    let canonical = draft.canonical().map_err(|e| e.to_string())?;
+    let key: [u8; 32] = hex::decode(signing_key_hex)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("signing key is not 32 bytes of hex")?;
+    let key = ed25519_dalek::SigningKey::from_bytes(&key);
+    let signature = key.sign(canonical.as_bytes()).to_bytes();
+    draft
+        .signed(&signature, key.verifying_key().as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

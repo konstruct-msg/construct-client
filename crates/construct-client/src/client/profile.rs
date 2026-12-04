@@ -10,7 +10,7 @@ use super::{Client, ClientEvent};
 use crate::grpc::GrpcClient;
 use crate::local_store::LocalStore;
 use crate::orchestrator_task::OrchestratorHandle;
-use crate::profile::{Avatar, AvatarRef, ProfileShare};
+use crate::profile::{AvatarRef, ProfileAvatar, SharedProfile};
 
 /// What a change does to the picture.
 #[derive(Debug, Clone)]
@@ -136,17 +136,17 @@ async fn deliver(
         Err(e) => return tracing::warn!("profile not read: {e}"),
     };
     let avatar = match &me.avatar {
-        None => Avatar::Removed,
+        None => ProfileAvatar::Removed,
         Some(jpeg) => match upload_avatar(grpc, jpeg).await {
-            Ok(r) => Avatar::Set(r),
+            Ok(avatar) => ProfileAvatar::Set { avatar },
             Err(e) => {
                 tracing::warn!("avatar not uploaded, the profile goes without it: {e}");
                 let _ = store.secure_save(REBROADCAST_OWED, &[1]);
-                Avatar::Unchanged
+                ProfileAvatar::Unchanged
             }
         },
     };
-    let profile = ProfileShare {
+    let profile = SharedProfile {
         display_name: crate::profile::outgoing_name(&me.display_name, &me.username, own_account),
         edited_at_ms: u64::try_from(me.edited_at_ms).unwrap_or(0),
         avatar,

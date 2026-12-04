@@ -2105,13 +2105,13 @@ impl Task {
     /// A profile `account` shared: applied if newer and they are held, then shown; an avatar it
     /// names is fetched aside.
     fn profile_received(&mut self, account: &str, body: &[u8]) {
-        let Some(profile) = crate::profile::ProfileShare::decode(body) else {
+        let Some(profile) = crate::profile::SharedProfile::read(body) else {
             return tracing::warn!("profile does not parse");
         };
         match self.storage.apply_profile(account, &profile, now_ms()) {
             Ok(Some(action)) => {
                 self.contact_updated(account);
-                if matches!(action, crate::profile::AvatarAction::Download(_)) {
+                if matches!(action, crate::profile::AvatarAction::Download { .. }) {
                     self.fetch_avatar(account.to_string());
                 }
             }
@@ -3761,10 +3761,10 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let profile = crate::profile::ProfileShare {
+        let profile = crate::profile::SharedProfile {
             display_name: "Боб".into(),
             edited_at_ms: 7,
-            avatar: crate::profile::Avatar::Removed,
+            avatar: crate::profile::ProfileAvatar::Removed,
         };
         task.profile_received(bob, &profile.encode());
         let held = task.storage.get_contact_by_id(bob).unwrap().unwrap();
@@ -4267,10 +4267,10 @@ mod block_tests {
     async fn a_blocked_contacts_control_frames_are_not_applied() {
         for (blocked, name) in [(true, "bob"), (false, "Боб")] {
             let (mut task, device) = task_with_bob(blocked);
-            let profile = crate::profile::ProfileShare {
+            let profile = crate::profile::SharedProfile {
                 display_name: "Боб".into(),
                 edited_at_ms: 7,
-                avatar: crate::profile::Avatar::Removed,
+                avatar: crate::profile::ProfileAvatar::Removed,
             };
             let mut follow_ups = Vec::new();
             task.dispatch(
