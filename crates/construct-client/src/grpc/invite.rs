@@ -2,11 +2,12 @@
 
 use prost::Message;
 
-use crate::invite::Invite;
 use crate::proto::services::v1::{
     AcceptInviteRequest, AcceptInviteResponse, InviteToken, RevokeInviteRequest,
     RevokeInviteResponse,
 };
+use base64::Engine as _;
+use construct_core::invite::Invite;
 
 use super::client::GrpcClient;
 use super::error::GrpcError;
@@ -29,9 +30,10 @@ pub async fn accept_invite(
         ts: invite.ts,
         // v5 has no ephemeral key; the field stays for the wire's older versions.
         eph_pub: String::new(),
-        sig: invite.sig.clone(),
+        // The proto carries the signature in base64.
+        sig: base64::engine::general_purpose::STANDARD.encode(&invite.sig),
         un: invite.un.clone(),
-        ttl: invite.ttl,
+        ttl: Some(invite.ttl),
         addr: invite.addr.clone().into(),
     };
     let req = AcceptInviteRequest {
