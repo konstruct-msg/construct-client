@@ -16,6 +16,8 @@ mod linking;
 mod lock;
 mod messages;
 mod orchestrator;
+#[cfg(test)]
+mod privacy_pass_stand;
 mod profile;
 #[cfg(test)]
 mod refused_token_stand;
