@@ -355,8 +355,9 @@ enum OrchestratorCommand {
     ServerDelegations {
         delegations: Vec<Vec<u8>>,
     },
-    /// A batch of Privacy Pass tokens came back from the issuer, or did not.
-    TokensIssued(Result<Vec<crate::tokens::Token>, crate::tokens::Outcome>),
+    /// The batch of Privacy Pass tokens on its way came back from the issuer, or did not
+    /// (`Task::settle_tokens`).
+    TokensIssued,
     /// Send `content` to `peer` under `message_id`: kept here as ours, copied to our other
     /// devices, then sent to each of the peer's.
     Send {
@@ -429,6 +430,19 @@ enum OrchestratorCommand {
     },
 }
 
+/// Whether a sealed envelope that failed with `e` goes again, paying: a payment refusal, once.
+fn sent_again_paying(e: &crate::grpc::GrpcError, retried: bool) -> bool {
+    !retried && crate::tokens::refusal_label(e).is_some()
+}
+
+/// A Privacy Pass batch on its way: what finalizes it, and where the issuer's answer lands.
+struct TokensInFlight {
+    batch: crate::tokens::Batch,
+    answer: tokio::sync::watch::Receiver<
+        Option<std::sync::Arc<Result<crate::tokens::Answer, crate::tokens::rule::Outcome>>>,
+    >,
+}
+
 #[derive(Debug)]
 enum SealedOutcome {
     /// Accepted; the server calls it `server_id`, and says of the tag it carried `intake_verdict`.
@@ -437,9 +451,9 @@ enum SealedOutcome {
         intake_verdict: i32,
     },
     Failed,
-    /// Refused on Privacy Pass grounds although it presented a tag: proof the tag was not
-    /// honoured, since an honoured one is never asked for a token. Sent again, paying.
-    CredentialRefused(Box<SealedInner>),
+    /// Refused on Privacy Pass grounds (`privacy_pass:<label>`): what it presented — the tag, the
+    /// unit, the token — was not honoured. Sent again once, paying (`rule::payment`).
+    PaymentRefused(Box<SealedInner>),
 }
 
 /// What became of a publish of our intake tags.
@@ -461,6 +475,8 @@ enum Outbound {
         local_id: String,
         device: String,
         vouched: bool,
+        /// Sent again after a payment refusal: a second refusal is an ordinary failure.
+        retried: bool,
     },
     /// A copy to one of our own devices: identified, on the authenticated connection.
     OwnCopy { envelope: Box<Envelope> },
@@ -549,6 +565,7 @@ fn spawn_sender(
                     local_id,
                     device,
                     vouched,
+                    retried,
                 } => {
                     let outcome = match crate::grpc::send_sealed_message(&anonymous, &inner).await {
                         Ok(crate::grpc::SealedSent {
@@ -561,9 +578,9 @@ fn spawn_sender(
                                 intake_verdict,
                             }
                         }
-                        Err(e) if vouched && is_privacy_pass_refusal(&e) => {
-                            tracing::info!(%local_id, error = %e, "intake tag not honoured — sending again with a token");
-                            SealedOutcome::CredentialRefused(inner)
+                        Err(e) if sent_again_paying(&e, retried) => {
+                            tracing::info!(%local_id, vouched, error = %e, "payment refused — paying and sending again once");
+                            SealedOutcome::PaymentRefused(inner)
                         }
                         Err(e) => {
                             tracing::warn!(%local_id, error = %e, "sealed send failed");
@@ -593,12 +610,6 @@ fn spawn_sender(
         }
     });
     tx
-}
-
-/// The server's Privacy Pass enforcement refusing an envelope: FAILED_PRECONDITION
-/// `privacy_pass:{label}` (iOS `StealthSendRecovery`).
-fn is_privacy_pass_refusal(e: &crate::grpc::GrpcError) -> bool {
-    matches!(e, crate::grpc::GrpcError::Status { code: 9, message } if message.contains("privacy_pass:"))
 }
 
 // ── The task ──────────────────────────────────────────────────────────────────
@@ -633,7 +644,12 @@ struct Task {
     media: Option<crate::media::MediaCache>,
     /// Privacy Pass tokens, one spent with each sealed message (`tokens`).
     wallet: crate::tokens::Wallet,
-    issuance: crate::tokens::Issuance,
+    issuance: crate::tokens::rule::Issuance,
+    /// The batch on its way, and where its answer lands. Set and cleared with the rule's own
+    /// in-flight mark (`start_batch`, `settle_tokens`).
+    tokens_in_flight: Option<TokensInFlight>,
+    /// A cold fill is running: each batch that adds tokens is followed by the next.
+    cold_fill: bool,
     spend_units: crate::tokens::SpendUnits,
     /// Contacts whose intake key the server did not accept this epoch.
     intake_suspended: crate::intake::Suspended,
@@ -664,7 +680,7 @@ impl Task {
     ) -> Self {
         orchestrator.set_trusted_server_keys(crate::trust::pinned_certificate_keys());
         let peers = PeerDevices::load(&storage);
-        let wallet = crate::tokens::Wallet::from_bytes(
+        let wallet = crate::tokens::wallet_from_kept(
             &storage
                 .secure_load(crate::tokens::WALLET_KEY)
                 .ok()
@@ -692,7 +708,9 @@ impl Task {
             anonymous: None,
             media: None,
             wallet,
-            issuance: crate::tokens::Issuance::default(),
+            issuance: crate::tokens::rule::Issuance::default(),
+            tokens_in_flight: None,
+            cold_fill: false,
             spend_units: crate::tokens::SpendUnits::default(),
             intake_suspended: crate::intake::Suspended::default(),
             cards_in_flight: HashSet::new(),
@@ -702,59 +720,125 @@ impl Task {
         }
     }
 
-    /// Ask the issuer for a batch when the wallet wants one (`tokens::Issuance::should_issue`);
-    /// the answer comes back as [`OrchestratorCommand::TokensIssued`].
-    fn top_up_tokens(&mut self) {
-        if !self
-            .issuance
-            .should_issue(self.wallet.len(), std::time::SystemTime::now())
-        {
-            return;
+    /// An app trigger (launch, maintenance): a cold wallet fills toward the bank at once, a low one
+    /// asks for one batch at the usual pace, a banked one nothing (`rule::Issuance::bootstrap`).
+    fn bootstrap_tokens(&mut self) {
+        let balance = self.wallet.balance();
+        match self.issuance.bootstrap(balance, now_ms()) {
+            crate::tokens::rule::Bootstrap::Skip => {}
+            crate::tokens::rule::Bootstrap::ColdStart { batches } => {
+                tracing::info!(
+                    wallet = balance,
+                    batches,
+                    "cold token wallet: filling toward the bank"
+                );
+                self.cold_fill = true;
+                self.start_batch(balance, true);
+            }
+            crate::tokens::rule::Bootstrap::Bank => self.top_up_tokens(),
         }
-        self.issuance.in_flight = true;
-        let want = (crate::tokens::BANK - self.wallet.len()).min(crate::tokens::BATCH);
+    }
+
+    /// After a spend, or when a send needs a token: a batch when the rule's gate says so.
+    fn top_up_tokens(&mut self) {
+        let balance = self.wallet.balance();
+        if self.issuance.gate(balance, now_ms()) == crate::tokens::rule::Gate::Start {
+            self.start_batch(balance, false);
+        }
+    }
+
+    /// Ask the issuer for a batch sized for `balance`; its answer lands in `tokens_in_flight` and
+    /// [`OrchestratorCommand::TokensIssued`] says so.
+    fn start_batch(&mut self, balance: u32, cold: bool) {
+        if cold {
+            self.issuance.cold_batch();
+        } else {
+            self.issuance.started();
+        }
+        let batch = crate::tokens::Batch::new(crate::tokens::rule::Issuance::batch_size(balance));
+        let points = batch.blinded_points();
+        let (answer_tx, answer) = tokio::sync::watch::channel(None);
         let grpc = self.grpc.clone();
         let back = self.self_cmd.clone();
         tokio::spawn(async move {
-            let result = crate::tokens::issue(&grpc, want).await;
-            let _ = back.send(OrchestratorCommand::TokensIssued(result));
+            let result = crate::tokens::issue(&grpc, &points).await;
+            let _ = answer_tx.send(Some(std::sync::Arc::new(result)));
+            let _ = back.send(OrchestratorCommand::TokensIssued);
         });
+        self.tokens_in_flight = Some(TokensInFlight { batch, answer });
     }
 
-    fn tokens_issued(&mut self, result: Result<Vec<crate::tokens::Token>, crate::tokens::Outcome>) {
-        let outcome = match result {
-            Ok(tokens) => {
-                let n = tokens.len();
-                self.wallet.deposit(tokens);
-                self.save_wallet();
-                crate::tokens::Outcome::Issued(n)
-            }
-            Err(outcome) => outcome,
+    /// The batch on its way, once its answer is in: finalized into the wallet, the rule told how it
+    /// ended, and a cold fill continued while batches add tokens. Whoever sees the answer first —
+    /// `TokensIssued`, or a send waiting for tokens — settles it; the other finds nothing.
+    fn settle_tokens(&mut self) {
+        let Some(result) = self
+            .tokens_in_flight
+            .as_ref()
+            .and_then(|f| f.answer.borrow().clone())
+        else {
+            return;
         };
-        let cold = self.wallet.len() < crate::tokens::COLD;
-        self.issuance.ended(&outcome, std::time::SystemTime::now());
-        match &outcome {
-            crate::tokens::Outcome::Issued(n) => {
-                tracing::info!(issued = n, wallet = self.wallet.len(), "tokens issued");
-                // A cold wallet fills toward the bank at once, batch after batch, as iOS's cold
-                // start does; a warm one waits out the pacing.
-                if *n > 0 && (cold || self.wallet.len() < crate::tokens::BANK / 2) {
-                    self.issuance.pacing_until = None;
-                    self.top_up_tokens();
+        let Some(TokensInFlight { batch, .. }) = self.tokens_in_flight.take() else {
+            return;
+        };
+        let before = self.wallet.balance();
+        let outcome = match result.as_ref() {
+            Ok(answer) => match self.wallet.deposit_batch(&batch, answer) {
+                Ok(n) => {
+                    self.save_wallet();
+                    crate::tokens::rule::Outcome::Issued(n)
                 }
+                Err(refused) => {
+                    tracing::warn!(reason = %refused.0, "token batch refused");
+                    crate::tokens::rule::Outcome::Rejected
+                }
+            },
+            Err(outcome) => *outcome,
+        };
+        self.issuance.ended(outcome, now_ms());
+        let after = self.wallet.balance();
+        match outcome {
+            crate::tokens::rule::Outcome::Issued(n) => {
+                tracing::info!(issued = n, wallet = after, "tokens issued")
             }
-            other => {
-                tracing::warn!(outcome = ?other, wallet = self.wallet.len(), "tokens not issued")
+            other => tracing::warn!(outcome = ?other, wallet = after, "tokens not issued"),
+        }
+        if self.cold_fill {
+            if matches!(outcome, crate::tokens::rule::Outcome::Issued(_))
+                && crate::tokens::rule::cold_fill_continues(before, after)
+            {
+                self.start_batch(after, true);
+            } else {
+                self.cold_fill = false;
             }
         }
     }
 
+    /// A send needs a token and the wallet is empty: start a batch if none is on its way, and wait
+    /// for it up to `rule::TOKEN_WAIT_MS`. Never while the issuer is backing off.
+    async fn wait_for_tokens(&mut self) {
+        match self.issuance.gate(0, now_ms()) {
+            crate::tokens::rule::Gate::Start => self.start_batch(0, false),
+            crate::tokens::rule::Gate::WaitForInFlight => {}
+            _ => return,
+        }
+        let Some(mut answer) = self.tokens_in_flight.as_ref().map(|f| f.answer.clone()) else {
+            return;
+        };
+        let wait = std::time::Duration::from_millis(crate::tokens::rule::TOKEN_WAIT_MS as u64);
+        let _ = tokio::time::timeout(wait, answer.wait_for(Option::is_some)).await;
+        self.settle_tokens();
+    }
+
     fn save_wallet(&self) {
-        if let Err(e) = self
-            .storage
-            .secure_save(crate::tokens::WALLET_KEY, &self.wallet.to_bytes())
-        {
-            tracing::warn!(error = %e, "token wallet not kept");
+        match self.wallet.to_kept() {
+            Ok(bytes) => {
+                if let Err(e) = self.storage.secure_save(crate::tokens::WALLET_KEY, &bytes) {
+                    tracing::warn!(error = %e, "token wallet not kept");
+                }
+            }
+            Err(e) => tracing::warn!(error = ?e, "token wallet not encoded"),
         }
     }
 
@@ -774,44 +858,51 @@ impl Task {
         }
     }
 
-    /// Pay for `inner`, envelope of message `message_id` to `account`: the message's spend id,
-    /// and a token sealed to the server unless another envelope of it already carries one.
-    /// Without a token (an empty wallet, no server key) it goes as it is — the certificate seal
-    /// still hides who sent it.
-    async fn pay(&mut self, inner: &mut SealedInner, account: &str, message_id: &str) {
-        let (spend_id, paid) = self.spend_units.unit(account, message_id);
-        inner.token_spend_id = spend_id.into();
-        if paid {
-            return;
-        }
-        let sealed = match self.token_key().await {
-            Some(key) => match self.wallet.take() {
-                Some(token) => match construct_core::crypto::privacy_pass::pp_seal_token_bytes(
-                    token.token.to_vec(),
-                    key,
-                ) {
-                    Ok(sealed) => Some((token, sealed)),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "token not sealed");
-                        None
-                    }
-                },
-                None => None,
-            },
-            None => None,
-        };
-        match sealed {
-            Some((token, sealed)) => {
-                inner.token_nonce = token.nonce.to_vec().into();
-                inner.token_bytes = sealed.into();
-                self.spend_units.paid(account, message_id);
-                self.save_wallet();
-                tracing::debug!(wallet = self.wallet.len(), "sealed send with a token");
+    /// Pay for `inner`, envelope of message `message_id` to `account` (`rule::payment`): nothing
+    /// when it presents the recipient's tag (`vouched`) or another envelope of the message already
+    /// paid; otherwise a token sealed to the server. Without one (an empty wallet after the wait, no
+    /// server key) it goes as it is — the certificate seal still hides who sent it. A token whose
+    /// seal fails stays in the wallet.
+    async fn pay(
+        &mut self,
+        inner: &mut SealedInner,
+        account: &str,
+        message_id: &str,
+        vouched: bool,
+        after_refusal: bool,
+    ) {
+        let now = now_ms();
+        let (spend_id, unit_paid) = self.spend_units.unit(account, message_id, now);
+        match crate::tokens::rule::payment(vouched, unit_paid, after_refusal) {
+            // The tag alone, as before units: the spend id goes with what pays.
+            crate::tokens::rule::Payment::Credential => return,
+            crate::tokens::rule::Payment::Covered => {
+                inner.token_spend_id = spend_id.into();
+                return;
             }
-            None => tracing::info!(
-                wallet = self.wallet.len(),
-                "sealed send without a token (empty wallet or no server key)"
-            ),
+            crate::tokens::rule::Payment::Token => inner.token_spend_id = spend_id.into(),
+        }
+        let Some(key) = self.token_key().await else {
+            tracing::info!(
+                wallet = self.wallet.balance(),
+                "sealed send without a token: no server key to seal it to"
+            );
+            self.top_up_tokens();
+            return;
+        };
+        if self.wallet.balance() == 0 {
+            self.wait_for_tokens().await;
+        }
+        match self.wallet.spend(&key) {
+            Ok(Some(spent)) => {
+                inner.token_nonce = spent.nonce.into();
+                inner.token_bytes = spent.sealed_token.into();
+                self.spend_units.paid(account, message_id, now);
+                self.save_wallet();
+                tracing::debug!(wallet = self.wallet.balance(), "sealed send with a token");
+            }
+            Ok(None) => tracing::info!("sealed send without a token: the wallet is empty"),
+            Err(e) => tracing::warn!(error = %e, "token not sealed; kept in the wallet"),
         }
         self.top_up_tokens();
     }
@@ -850,7 +941,7 @@ impl Task {
             self.ui_error(format!("[PREKEYS] {e}"));
         }
         // Tokens before the first message, not with it: a cold wallet fills at launch.
-        self.top_up_tokens();
+        self.bootstrap_tokens();
         // The auxiliary Signal stream: best-effort, kept for the life of the task. Wakeup and
         // presence ride it; SDP never does (call-signaling-e2ee-primary).
         {
@@ -883,7 +974,7 @@ impl Task {
                 _ = intake_recheck.tick() => self.publish_intake().await,
                 _ = maintenance.tick() => {
                     // A wallet below the bank, or past an issuer back-off, asks again.
-                    self.top_up_tokens();
+                    self.bootstrap_tokens();
                     if let Err(e) = crate::prekeys::maintain(
                         &mut self.orchestrator,
                         &self.storage,
@@ -1056,7 +1147,7 @@ impl Task {
                 self.devices_checked.remove(&self.identity.user_id);
                 self.vouch(device_id, &evidence, &keys);
             }
-            OrchestratorCommand::TokensIssued(result) => self.tokens_issued(result),
+            OrchestratorCommand::TokensIssued => self.settle_tokens(),
             OrchestratorCommand::SealedSettled {
                 device,
                 local_id,
@@ -1973,15 +2064,15 @@ impl Task {
         let mut inner = sealing::sealed_inner(&account, device, body, content_type);
         // An envelope the recipient vouched for owes nothing; every other one pays.
         let vouched = self.present_tag(&mut inner, &account).await;
-        if !vouched {
-            self.pay(&mut inner, &account, &local_id).await;
-        }
+        self.pay(&mut inner, &account, &local_id, vouched, false)
+            .await;
         self.sealed_tx
             .send(Outbound::Sealed {
                 inner: Box::new(inner),
                 local_id,
                 device: device.to_string(),
                 vouched,
+                retried: false,
             })
             .map_err(|_| "sealed sender worker stopped".to_string())
     }
@@ -2047,13 +2138,20 @@ impl Task {
                 }
             }
             SealedOutcome::Failed => {}
-            // Once: the envelope sent again carries no tag, so it cannot come back here.
-            SealedOutcome::CredentialRefused(mut inner) => {
+            // Once (`retried`): what it presented was not honoured, so it goes again paying — a
+            // tag rests for the day, pacing and back-off are stale (`rule::Issuance::force`), and
+            // the token is fresh. Never as an identified send.
+            SealedOutcome::PaymentRefused(mut inner) => {
                 let Some(account) = account else { return };
-                self.intake_suspended
-                    .suspend(&account, crate::intake::epoch_now());
-                inner.intake_tag_sealed = Default::default();
-                self.pay(&mut inner, &account, &local_id).await;
+                if vouched {
+                    self.intake_suspended
+                        .suspend(&account, crate::intake::epoch_now());
+                    inner.intake_tag_sealed = Default::default();
+                }
+                inner.token_nonce = Default::default();
+                inner.token_bytes = Default::default();
+                self.issuance.force();
+                self.pay(&mut inner, &account, &local_id, false, true).await;
                 if card {
                     self.cards_in_flight
                         .insert((local_id.clone(), device.clone()));
@@ -2063,6 +2161,7 @@ impl Task {
                     local_id,
                     device,
                     vouched: false,
+                    retried: true,
                 });
             }
         }
@@ -4061,7 +4160,7 @@ mod intake_tests {
             device.clone(),
             "card-1".into(),
             true,
-            SealedOutcome::CredentialRefused(Box::new(inner)),
+            SealedOutcome::PaymentRefused(Box::new(inner)),
         )
         .await;
         assert!(
@@ -4073,13 +4172,15 @@ mod intake_tests {
             local_id,
             device: to,
             vouched,
+            retried,
         }) = rx.try_recv()
         else {
             panic!("not sent again");
         };
         assert!(inner.intake_tag_sealed.is_empty());
         assert!(!inner.token_spend_id.is_empty(), "it pays");
-        assert!(!vouched, "so a second refusal is an ordinary failure");
+        assert!(!vouched);
+        assert!(retried, "so a second refusal is an ordinary failure");
         assert_eq!(
             (local_id.as_str(), to.as_str()),
             ("card-1", device.as_str())
@@ -4090,24 +4191,69 @@ mod intake_tests {
         );
     }
 
+    /// Mutations that redden it: a second refusal sent again; another failure sent again.
     #[test]
-    fn a_privacy_pass_refusal_is_told_from_other_failures() {
+    fn a_payment_refusal_goes_again_once() {
         use crate::grpc::GrpcError;
-        assert!(is_privacy_pass_refusal(&GrpcError::status(
-            9,
-            "SendSealedMessage refused: privacy_pass:missing"
-        )));
-        assert!(!is_privacy_pass_refusal(&GrpcError::status(
-            9,
-            "rate limited"
-        )));
-        assert!(!is_privacy_pass_refusal(&GrpcError::status(
-            8,
-            "privacy_pass:missing"
-        )));
-        assert!(!is_privacy_pass_refusal(&GrpcError::transport(
-            "privacy_pass:missing"
-        )));
+        let refusal = GrpcError::status(9, "privacy_pass:missing_token");
+        assert!(sent_again_paying(&refusal, false));
+        assert!(!sent_again_paying(&refusal, true));
+        assert!(!sent_again_paying(
+            &GrpcError::status(9, "rate limited"),
+            false
+        ));
+        assert!(!sent_again_paying(
+            &GrpcError::transport("privacy_pass:x"),
+            false
+        ));
+    }
+
+    /// A refusal of an envelope that paid (no tag): sent again once, paying afresh, and our pacing
+    /// toward the issuer is dropped. construct-client let it fail until 0.89 (todo 378, B2).
+    #[tokio::test]
+    async fn a_refused_payment_is_sent_again_paying() {
+        let (mut task, mut rx, device) = task_with_bob();
+        task.issuance.started();
+        task.issuance
+            .ended(crate::tokens::rule::Outcome::Disabled, now_ms());
+        let inner = SealedInner {
+            token_nonce: vec![1; 32].into(),
+            token_bytes: vec![2; 80].into(),
+            ..Default::default()
+        };
+        task.sealed_settled(
+            device.clone(),
+            "m-1".into(),
+            false,
+            SealedOutcome::PaymentRefused(Box::new(inner)),
+        )
+        .await;
+        assert!(
+            !task
+                .intake_suspended
+                .is_suspended(BOB, crate::intake::epoch_now()),
+            "no tag was presented"
+        );
+        let Ok(Outbound::Sealed { inner, retried, .. }) = rx.try_recv() else {
+            panic!("not sent again");
+        };
+        assert!(retried);
+        assert!(!inner.token_spend_id.is_empty(), "it pays");
+        assert_ne!(
+            &inner.token_nonce[..],
+            &[1u8; 32][..],
+            "not the refused token"
+        );
+        // The hour the disabled issuer was given is dropped: a batch was asked for at once, and
+        // one that failed here (no server) waits a transport blip's two minutes, not the hour.
+        assert_ne!(
+            task.issuance.gate(
+                1,
+                now_ms() + crate::tokens::rule::TRANSIENT_RETRY_MS + 1_000
+            ),
+            crate::tokens::rule::Gate::BlockedByBackoff,
+            "the back-off is stale"
+        );
     }
 
     /// Removing a contact replaces our key even when the server cannot be asked: above our own

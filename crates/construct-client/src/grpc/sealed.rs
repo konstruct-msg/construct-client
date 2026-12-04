@@ -82,9 +82,11 @@ pub async fn send_sealed_message(
     let resp = SendMessageResponse::decode(bytes.as_slice())
         .map_err(|e| GrpcError::transport(format!("SendSealedMessage decode: {e}")))?;
     if let Some(error) = resp.error {
+        // The server's text as it came: a payment refusal is read from its start,
+        // `privacy_pass:<label>` (`tokens::refusal_label`), as iOS and Android read it.
         return Err(GrpcError::status(
             error.error_code as u32,
-            format!("SendSealedMessage refused: {}", error.error_message),
+            error.error_message,
         ));
     }
     if !resp.success {
@@ -101,7 +103,7 @@ pub async fn send_sealed_message(
 pub async fn issue_tokens(
     client: &GrpcClient,
     blinded: &[Vec<u8>],
-) -> Result<crate::tokens::Evaluated, GrpcError> {
+) -> Result<crate::tokens::Answer, GrpcError> {
     use crate::proto::services::v1::{IssueTokensRequest, IssueTokensResponse};
     let req = IssueTokensRequest {
         blinded_points: blinded.iter().map(|p| p.clone().into()).collect(),
@@ -111,8 +113,8 @@ pub async fn issue_tokens(
         .await?;
     let resp = IssueTokensResponse::decode(bytes.as_slice())
         .map_err(|e| GrpcError::transport(format!("IssueTokens decode: {e}")))?;
-    Ok(crate::tokens::Evaluated {
-        points: resp
+    Ok(crate::tokens::Answer {
+        evaluated: resp
             .evaluated_points
             .into_iter()
             .map(|p| p.to_vec())
