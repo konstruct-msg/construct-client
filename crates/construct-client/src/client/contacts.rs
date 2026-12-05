@@ -138,11 +138,10 @@ impl Client {
                 return self.emit(ClientEvent::Notice(format!("Block not saved: {e}")));
             }
         }
-        if let Err(e) = crate::block_sync::record(store, &contact_id, blocked, None) {
-            // The flag holds; the server's row is read back the other way at the next start.
-            tracing::warn!("block wish not kept: {e:#}");
+        match crate::block_sync::record(store, &contact_id, blocked, None) {
+            Ok(()) => self.sync_blocks(),
+            Err(e) => tracing::warn!("block wish not kept: {e:#}"),
         }
-        self.sync_blocks();
         if let Ok(Some(contact)) = store.get_contact_by_id(&contact_id) {
             self.emit(ClientEvent::Bridge(
                 crate::bridge::BridgeEvent::ContactUpdated { contact },
@@ -263,7 +262,8 @@ mod tests {
             blocked: true,
         });
         assert!(store.is_blocked("bob"));
-        let wish = &store.block_wishes()["bob"];
+        let wishes = store.block_wishes().unwrap();
+        let wish = wishes.get("bob").unwrap();
         assert!(wish.blocked && wish.reason.is_none());
         assert!(matches!(
             events.try_recv(),
@@ -277,7 +277,7 @@ mod tests {
         });
         assert!(!store.is_blocked("bob"));
         assert!(
-            !store.block_wishes()["bob"].blocked,
+            !store.block_wishes().unwrap().get("bob").unwrap().blocked,
             "the later wish replaces the earlier"
         );
         assert!(matches!(
@@ -290,7 +290,7 @@ mod tests {
             contact_id: "nobody".into(),
             blocked: true,
         });
-        assert!(!store.block_wishes().contains_key("nobody"));
+        assert!(store.block_wishes().unwrap().get("nobody").is_none());
         assert!(matches!(events.try_recv(), Ok(ClientEvent::Notice(_))));
         assert!(events.try_recv().is_err());
     }

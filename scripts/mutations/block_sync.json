@@ -1,0 +1,164 @@
+[
+  {
+    "name": "a failed read is treated as an empty queue",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "let mut wishes = store.load_wishes()?;\n    wishes.record(account, blocked, reason);",
+    "replace": "let mut wishes = store.load_wishes().unwrap_or_default();\n    wishes.record(account, blocked, reason);",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "a failed settlement is hidden",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "wishes.settled(account, sent);\n    store.save_wishes(&wishes)",
+    "replace": "wishes.settled(account, sent);\n    let _ = store.save_wishes(&wishes);\n    Ok(())",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "flush ignores a read failure",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "let wishes = store.load_wishes()?;",
+    "replace": "let wishes = store.load_wishes().unwrap_or_default();",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "flush ignores a failed settlement",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "confirm(store, account, intent)?;",
+    "replace": "let _ = confirm(store, account, intent);",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "the wait starts at the next attempt",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "block_sync::backoff_ms(attempt)",
+    "replace": "block_sync::backoff_ms(attempt + 1)",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "read back before the queued unblock was sent",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "Disposition::Retry => return Ok(Some(e)),",
+    "replace": "Disposition::Retry => return Ok(None),",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "settle the new wish instead of the sent one",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "wishes.settled(account, sent);",
+    "replace": "if let Some(newer) = wishes.get(account).cloned() { wishes.settled(account, &newer); }",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "drop every failed send",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "block_sync::disposition(e.as_send_error())",
+    "replace": "Disposition::Drop",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "retry every server refusal",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "block_sync::disposition(e.as_send_error())",
+    "replace": "Disposition::Retry",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "invert the recorded wish",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "wishes.record(account, blocked, reason);",
+    "replace": "wishes.record(account, !blocked, reason);",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "lose the reason before sending",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "intent.reason.as_deref()",
+    "replace": "None",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "adopt over the queued unblock",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "let adopt = store\n        .block_wishes()?\n        .to_adopt(&server_blocked, |id| store.is_blocked(id));",
+    "replace": "let adopt = Wishes::default().to_adopt(&server_blocked, |id| store.is_blocked(id));",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "forget which blocks are already shown",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": ".to_adopt(&server_blocked, |id| store.is_blocked(id));",
+    "replace": ".to_adopt(&server_blocked, |_| false);",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "do not publish the adopted contact",
+    "file": "crates/construct-client/src/block_sync.rs",
+    "find": "let _ = events.send(ClientEvent::Bridge(\n                crate::bridge::BridgeEvent::ContactUpdated { contact },\n            ));",
+    "replace": "let _ = &contact;",
+    "tests": [
+      "block_sync"
+    ]
+  },
+  {
+    "name": "write another CFE type",
+    "file": "crates/construct-client/src/local_store.rs",
+    "find": "&rule_state::encode_block_wishes(wishes)?",
+    "replace": "&rule_state::encode_mailbox_gap(&Default::default())?",
+    "tests": [
+      "local_store::tests"
+    ]
+  },
+  {
+    "name": "ignore the earlier CFE wishes",
+    "file": "crates/construct-client/src/local_store.rs",
+    "find": "Ok(rule_state::decode_block_wishes(&kept))",
+    "replace": "Ok(Default::default())",
+    "tests": [
+      "local_store::tests"
+    ]
+  },
+  {
+    "name": "change the key of the earlier CFE",
+    "file": "crates/construct-client/src/local_store.rs",
+    "find": "const BLOCK_WISHES_KEY: &str = \"block_sync.pending.v1\";",
+    "replace": "const BLOCK_WISHES_KEY: &str = \"block_sync.pending.v2\";",
+    "tests": [
+      "local_store::tests"
+    ]
+  },
+  {
+    "name": "drop malformed earlier JSON",
+    "file": "crates/construct-client/src/local_store.rs",
+    "find": "serde_json::from_slice(&kept).context(\"earlier block wishes do not read\")?",
+    "replace": "serde_json::from_slice(&kept).unwrap_or_default()",
+    "tests": [
+      "local_store::tests"
+    ]
+  }
+]

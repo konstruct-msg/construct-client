@@ -933,23 +933,34 @@ impl LocalStore {
         Ok(self.store.set_contact_blocked(id, blocked)?)
     }
 
-    /// What the person wants the server's block list to hold, not yet sent (`crate::block_sync`).
-    /// Who one blocks says who one knows, so it is kept with the account. An unreadable record is
-    /// dropped: the server's list is read back after it.
-    pub fn block_wishes(&self) -> crate::block_sync::Wishes {
-        self.load_state(BLOCK_WISHES_KEY, CfeMessageType::ClientBlockWishes)
-            .unwrap_or_else(|e| {
-                tracing::warn!("{BLOCK_WISHES_KEY} does not read, dropped: {e:#}");
-                None
-            })
-            .unwrap_or_default()
+    /// The core's wishes in the account's existing CFE record. Storage errors stop sync;
+    /// malformed CFE follows the core's empty-state policy.
+    ///
+    /// # Errors
+    /// Returns storage errors and errors reading or migrating earlier JSON.
+    pub fn block_wishes(&self) -> Result<crate::block_sync::Wishes> {
+        let Some(kept) = self.secure_load(BLOCK_WISHES_KEY)? else {
+            return Ok(Default::default());
+        };
+        if cfe::looks_like_legacy_json(&kept) {
+            // Earlier builds' JSON only, until LEGACY_JSON_UNTIL (2027-01-31).
+            let wishes =
+                serde_json::from_slice(&kept).context("earlier block wishes do not read")?;
+            self.set_block_wishes(&wishes)?;
+            return Ok(wishes);
+        }
+        Ok(rule_state::decode_block_wishes(&kept))
     }
 
+    /// Persist the core's CFE, or delete an empty queue.
+    ///
+    /// # Errors
+    /// Returns encoding or storage errors.
     pub fn set_block_wishes(&self, wishes: &crate::block_sync::Wishes) -> Result<()> {
         if wishes.is_empty() {
             return self.secure_delete(BLOCK_WISHES_KEY);
         }
-        self.save_state(BLOCK_WISHES_KEY, CfeMessageType::ClientBlockWishes, wishes)
+        self.secure_save(BLOCK_WISHES_KEY, &rule_state::encode_block_wishes(wishes)?)
     }
 
     /// Delete a contact with its chat, messages and devices.
@@ -1212,7 +1223,6 @@ mod tests {
     /// Mutation that reddens it: write `serde_json::to_vec` in `save_state` or `set_mailbox_gap`.
     #[test]
     fn state_is_kept_as_cfe_of_its_own_type() {
-        use crate::block_sync::Intent;
         use crate::mailbox_gap::Report;
         let s = LocalStore::open_in_memory().unwrap();
         let mut notice = crate::mailbox_gap::Notice::default();
@@ -1221,15 +1231,8 @@ mod tests {
             resumes_at: String::new(),
         });
         s.set_mailbox_gap(&notice).unwrap();
-        let wishes = [(
-            "bob".to_string(),
-            Intent {
-                blocked: true,
-                reason: None,
-            },
-        )]
-        .into_iter()
-        .collect();
+        let mut wishes = crate::block_sync::Wishes::default();
+        wishes.record("bob", true, None);
         s.set_block_wishes(&wishes).unwrap();
         let kind = |key: &str| {
             cfe::decode(&s.secure_load(key).unwrap().unwrap())
@@ -1259,7 +1262,10 @@ mod tests {
             s.mailbox_gap().interval().is_some(),
             "the open report survives"
         );
-        assert!(s.block_wishes()["bob"].blocked, "the wish survives");
+        assert!(
+            s.block_wishes().unwrap().get("bob").unwrap().blocked,
+            "the wish survives"
+        );
         for key in [MAILBOX_GAP_KEY, BLOCK_WISHES_KEY] {
             let kept = s.secure_load(key).unwrap().unwrap();
             assert!(cfe::decode(&kept).is_ok(), "{key} is CFE now");
@@ -1309,23 +1315,76 @@ mod tests {
 
     #[test]
     fn the_wishes_for_the_server_are_kept_and_an_empty_set_is_removed() {
-        use crate::block_sync::Intent;
         let s = LocalStore::open_in_memory().unwrap();
-        assert!(s.block_wishes().is_empty());
-        let wishes = [(
-            "bob".to_string(),
-            Intent {
-                blocked: true,
-                reason: Some("spam".into()),
-            },
-        )]
-        .into();
+        assert!(s.block_wishes().unwrap().is_empty());
+        let mut wishes = crate::block_sync::Wishes::default();
+        wishes.record("bob", true, Some("spam"));
         s.set_block_wishes(&wishes).unwrap();
-        assert_eq!(s.block_wishes(), wishes);
+        assert_eq!(s.block_wishes().unwrap(), wishes);
         s.set_block_wishes(&Default::default()).unwrap();
         assert_eq!(s.secure_load(BLOCK_WISHES_KEY).unwrap(), None);
         s.secure_save(BLOCK_WISHES_KEY, b"{not json").unwrap();
-        assert!(s.block_wishes().is_empty(), "unreadable is dropped");
+        assert!(
+            s.block_wishes().is_err(),
+            "unreadable earlier JSON is reported"
+        );
+        assert_eq!(
+            s.secure_load(BLOCK_WISHES_KEY).unwrap().unwrap(),
+            b"{not json"
+        );
+        s.secure_save(BLOCK_WISHES_KEY, b"broken CFE").unwrap();
+        assert!(
+            s.block_wishes().unwrap().is_empty(),
+            "the core decides how malformed CFE starts"
+        );
+    }
+
+    /// TODO 378/B4: the earlier HashMap is already CFE 0x69. Read it through the core and
+    /// update it without changing its key or wrapping the CFE in a second envelope.
+    #[test]
+    fn earlier_block_wishes_remain_readable_when_the_core_updates_them() {
+        #[derive(Serialize)]
+        struct EarlierIntent<'a> {
+            blocked: bool,
+            reason: Option<&'a str>,
+        }
+        let earlier = std::collections::HashMap::from([
+            (
+                "bob".to_owned(),
+                EarlierIntent {
+                    blocked: false,
+                    reason: None,
+                },
+            ),
+            (
+                "alice".to_owned(),
+                EarlierIntent {
+                    blocked: true,
+                    reason: Some("spam"),
+                },
+            ),
+        ]);
+        let kept = cfe::encode(CfeMessageType::ClientBlockWishes, &earlier).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        store.secure_save("block_sync.pending.v1", &kept).unwrap();
+        let wishes = store.block_wishes().unwrap();
+        assert_eq!(wishes.len(), 2);
+        assert!(!wishes.get("bob").unwrap().blocked);
+        assert_eq!(wishes.get("alice").unwrap().reason.as_deref(), Some("spam"));
+        crate::block_sync::record(&store, "carol", true, Some("new")).unwrap();
+        let kept = store.secure_load("block_sync.pending.v1").unwrap().unwrap();
+        assert_eq!(
+            cfe::decode(&kept).unwrap().msg_type,
+            CfeMessageType::ClientBlockWishes
+        );
+        let restored = rule_state::decode_block_wishes(&kept);
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored.get("bob"), wishes.get("bob"));
+        assert_eq!(restored.get("alice"), wishes.get("alice"));
+        assert_eq!(
+            restored.get("carol").unwrap().reason.as_deref(),
+            Some("new")
+        );
     }
 
     #[test]
