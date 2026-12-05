@@ -50,7 +50,7 @@ def main():
     originals = {}
     for mutation in mutations:
         path = (ROOT / mutation['file']).resolve()
-        if not path.is_relative_to(ROOT / 'crates'):
+        if ROOT / 'crates' not in path.parents:
             raise RuntimeError(f'not a crate source: {path}')
         status = subprocess.check_output(['git', 'status', '--porcelain', '--', str(path)], cwd=ROOT, text=True)
         if status.strip():
