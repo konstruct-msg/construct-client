@@ -1,0 +1,6 @@
+[project]
+name = "konstruct-mcp-stand"
+version = "0.0.0"
+description = "Synthetic, read-only MCP fixture for pilot 389; not a network client"
+requires-python = ">=3.12,<3.15"
+dependencies = ["mcp>=1.26,<2"]
