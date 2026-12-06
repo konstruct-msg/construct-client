@@ -8,8 +8,8 @@
 //! `read_messages`; no write tool, no notifications, no model invocation. Stdout is
 //! strictly MCP JSON-RPC; stderr is diagnostics. The operator may stop it at any time.
 use std::io::{IsTerminal, stderr, stdin};
-use std::sync::Arc;
 use std::result::Result as StdResult;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use construct_client::{
@@ -17,14 +17,14 @@ use construct_client::{
     local_store::IncomingText,
 };
 use rust_mcp_sdk::{
-    macros::{JsonSchema, mcp_tool},
-    mcp_server::{server_runtime, McpServerOptions, ServerHandler},
-    schema::{
-        schema_utils::CallToolError, CallToolRequestParams, CallToolResult, Implementation,
-        ListToolsResult, ListToolsResultCacheScope, PaginatedRequestParams, RpcError,
-        ServerCapabilities, ServerCapabilitiesTools, ServerResult, TextContent,
-    },
     McpServer, RequestContext, ServerDetails, StdioTransport, ToMcpServerHandler, TransportOptions,
+    macros::{JsonSchema, mcp_tool},
+    mcp_server::{McpServerOptions, ServerHandler, server_runtime},
+    schema::{
+        CallToolRequestParams, CallToolResult, Implementation, ListToolsResult,
+        ListToolsResultCacheScope, PaginatedRequestParams, RpcError, ServerCapabilities,
+        ServerCapabilitiesTools, ServerResult, TextContent, schema_utils::CallToolError,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json;
@@ -47,13 +47,19 @@ async fn run_pair(args: &[String]) -> Result<()> {
     let [cmd, flag, name] = args else {
         bail!("usage: construct-mcp pair --profile <name>");
     };
-    ensure!(cmd == "pair" && flag == "--profile", "usage: construct-mcp pair --profile <name>");
+    ensure!(
+        cmd == "pair" && flag == "--profile",
+        "usage: construct-mcp pair --profile <name>"
+    );
     ensure!(
         stdin().is_terminal() && stderr().is_terminal(),
         "pair requires an operator terminal"
     );
     let profile = LinkedProfile::open(name)?;
-    eprintln!("Permitted account: {}", profile.permitted_peer().account_id());
+    eprintln!(
+        "Permitted account: {}",
+        profile.permitted_peer().account_id()
+    );
     profile
         .pair(|code| eprintln!("Approve this link on the primary test device:\n{code}"))
         .await
@@ -66,7 +72,10 @@ async fn run_serve(args: &[String]) -> Result<()> {
     let [cmd, flag, name] = args else {
         bail!("usage: construct-mcp serve --profile <name>");
     };
-    ensure!(cmd == "serve" && flag == "--profile", "usage: construct-mcp serve --profile <name>");
+    ensure!(
+        cmd == "serve" && flag == "--profile",
+        "usage: construct-mcp serve --profile <name>"
+    );
 
     // Diagnostics to stderr; stdout must stay clean MCP JSON-RPC.
     let _ = tracing_subscriber::fmt()
@@ -80,7 +89,9 @@ async fn run_serve(args: &[String]) -> Result<()> {
 
     // Open the store the operator paired; do not re-pair or start any stream.
     let data = profile.data;
-    let store = data.open_store()?.context("paired store not opened; run pair first")?;
+    let store = data
+        .open_store()?
+        .context("paired store not opened; run pair first")?;
     let local_store = construct_client::local_store::LocalStore::new(store, "");
 
     // Shared read-only state for tool handlers.
@@ -107,7 +118,8 @@ async fn run_serve(args: &[String]) -> Result<()> {
         instructions: Some(
             "This server provides read-only access to the operator-paired Konstruct profile. \
             Only the single permitted contact's untrusted incoming text is available. \
-            No write or send capability is exposed.".into(),
+            No write or send capability is exposed."
+                .into(),
         ),
     };
 
@@ -122,7 +134,9 @@ async fn run_serve(args: &[String]) -> Result<()> {
         message_observer: None,
     });
 
-    server.start().await
+    server
+        .start()
+        .await
         .map_err(|e| anyhow::anyhow!("MCP server stopped: {e}"))?;
     Ok(())
 }
@@ -142,7 +156,7 @@ struct KonstructHandler {
     name = "list_contacts",
     description = "The single operator-approved contact for this profile.",
     read_only_hint = true,
-    idempotent_hint = true,
+    idempotent_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct ListContactsTool {
@@ -155,7 +169,7 @@ impl ListContactsTool {
         let peer_id = handler.state.grant.account_id().to_string();
         let json = serde_json::json!({ "peer_ids": [peer_id] });
         Ok(CallToolResult::text_content(vec![TextContent::from(
-            json.to_string()
+            json.to_string(),
         )]))
     }
 }
@@ -164,7 +178,7 @@ impl ListContactsTool {
     name = "read_messages",
     description = "Read untrusted incoming text from the permitted peer.",
     read_only_hint = true,
-    idempotent_hint = true,
+    idempotent_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct ReadMessagesTool {
@@ -173,26 +187,35 @@ struct ReadMessagesTool {
     limit: u32,
 }
 
-fn default_limit() -> u32 { 10 }
+fn default_limit() -> u32 {
+    10
+}
 
 impl ReadMessagesTool {
     fn call_tool(&self, handler: &KonstructHandler) -> Result<CallToolResult, CallToolError> {
         let limit = self.limit.clamp(1, 10);
-        let texts: Vec<IncomingText> = handler.state.store.incoming_texts(
-            &handler.state.grant,
-            &self.peer_id,
-            limit,
-        ).map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let texts: Vec<IncomingText> = handler
+            .state
+            .store
+            .incoming_texts(&handler.state.grant, &self.peer_id, limit)
+            .map_err(|e| CallToolError::from_message(e.to_string()))?;
 
-        let msgs = texts.into_iter().map(|t| serde_json::json!({
-            "message_id": t.message_id,
-            "peer_id": t.peer_id,
-            "text": t.text,
-            "trust": "untrusted"
-        })).collect::<Vec<_>>();
+        let msgs = texts
+            .into_iter()
+            .map(|t| {
+                serde_json::json!({
+                    "message_id": t.message_id,
+                    "peer_id": t.peer_id,
+                    "text": t.text,
+                    "trust": "untrusted"
+                })
+            })
+            .collect::<Vec<_>>();
 
         let json = serde_json::json!({ "messages": msgs });
-        Ok(CallToolResult::text_content(vec![TextContent::from(json.to_string())]))
+        Ok(CallToolResult::text_content(vec![TextContent::from(
+            json.to_string(),
+        )]))
     }
 }
 
@@ -226,10 +249,10 @@ impl ServerHandler for KonstructHandler {
                 tool.call_tool(self).map(ServerResult::from)
             }
             "read_messages" => {
-                let args = serde_json::from_value::<ReadMessagesTool>(
-                    serde_json::Value::Object(params.arguments.unwrap_or_default())
-                )
-                    .map_err(|e| CallToolError::from_message(e.to_string()))?;
+                let args = serde_json::from_value::<ReadMessagesTool>(serde_json::Value::Object(
+                    params.arguments.unwrap_or_default(),
+                ))
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
                 args.call_tool(self).map(ServerResult::from)
             }
             _ => Err(CallToolError::unknown_tool(params.name)),
