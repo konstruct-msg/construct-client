@@ -33,4 +33,7 @@ This is client/E2E traffic (including crypto, receipts and directory lookups), n
 latency or a capacity claim. Admission failures stop a load run; never disable production gates
 or switch to identified sends to make a benchmark pass. Keep each account's HOME and logs private.
 
+For the synthetic, read-only Codex / Claude Code connector stand (no account or server), see
+[`testing/mcp-stand`](testing/mcp-stand/README.md). It checks MCP, not message delivery.
+
 Licensed under MPL-2.0.
