@@ -18,7 +18,7 @@ struct Settings {
 }
 
 /// An account explicitly chosen in operator configuration, never learned from message text.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(try_from = "String")]
 pub struct PermittedPeer(String);
 
@@ -42,7 +42,7 @@ impl PermittedPeer {
 
 /// A named, locked profile. One local OS account owns its configuration and directory.
 pub struct LinkedProfile {
-    data: DataDir,
+    pub data: DataDir,
     settings: Settings,
 }
 
