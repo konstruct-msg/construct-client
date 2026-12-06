@@ -82,7 +82,7 @@ pub(crate) struct AuthSuccess {
 }
 
 /// Where the session (keys and tokens) lives in the store.
-const SESSION_KEY: &str = "account.session";
+pub(super) const SESSION_KEY: &str = "account.session";
 
 impl Client {
     /// Lock the data directory, once per process. Another shell holding it is a failure.
@@ -447,15 +447,7 @@ impl Client {
             return Ok(());
         };
         let store = self.store.as_ref().ok_or("no store open")?;
-        store
-            .secure_save(crate::prekeys::KEY_RECORD, &record)
-            .map_err(|e| format!("{e:#}"))?;
-        if let Some(cursor) = cursor {
-            store
-                .save_stream_cursor(&cursor)
-                .map_err(|e| format!("{e:#}"))?;
-        }
-        Ok(())
+        keep_link_keys(store, &record, cursor.as_deref()).map_err(|e| format!("{e:#}"))
     }
 
     /// Become a new device of an existing account (Flow B): make the keys, hand them to the
@@ -467,38 +459,28 @@ impl Client {
         let events = self.events.clone();
         let grpc = self.grpc.clone();
         let task = tokio::spawn(async move {
-            let prep = match tokio::task::spawn_blocking(crate::auth::prepare_join).await {
-                Ok(Ok(prep)) => prep,
-                Ok(Err(e)) => return drop(events.send(ClientEvent::LinkFailed(format!("{e:#}")))),
-                Err(e) => return drop(events.send(ClientEvent::LinkFailed(e.to_string()))),
-            };
-            if let Err(e) = crate::grpc::submit_join_request(&grpc, &prep.request).await {
-                return drop(events.send(ClientEvent::LinkFailed(format!(
-                    "The server did not take the request: {e}"
-                ))));
+            match approved_join(&grpc, |code| {
+                let _ = events.send(ClientEvent::LinkCode(code));
+            })
+            .await
+            {
+                Ok(join) => {
+                    let session = join.session;
+                    let _ = inbox.send(Inbox::Auth(AuthMsg::Success(Box::new(AuthSuccess {
+                        user_id: session.user_id.clone(),
+                        device_id: session.device_id.clone(),
+                        access_token: session.access_token.clone(),
+                        full_session: session.clone(),
+                        pending_save: Some(session),
+                        key_record: Some(join.key_record),
+                        link_cursor: join.cursor,
+                        username: None,
+                    }))));
+                }
+                Err(e) => {
+                    let _ = events.send(ClientEvent::LinkFailed(format!("{e:#}")));
+                }
             }
-            let _ = events.send(ClientEvent::LinkCode(prep.qr.clone()));
-            let device_id = prep.request.device_id.clone();
-            let tokens = match crate::auth::wait_for_approval(&grpc, &prep.session_secrets).await {
-                Ok(tokens) => tokens,
-                Err(e) => return drop(events.send(ClientEvent::LinkFailed(format!("{e:#}")))),
-            };
-            let mut session = prep.session_secrets;
-            session.user_id = tokens.user_id.clone();
-            session.access_token = tokens.access_token.clone();
-            session.refresh_token = tokens.refresh_token;
-            session.expires_at = tokens.expires_at;
-            let link_cursor = construct_core::session_token::start_cursor(&tokens.access_token);
-            let _ = inbox.send(Inbox::Auth(AuthMsg::Success(Box::new(AuthSuccess {
-                user_id: tokens.user_id,
-                device_id,
-                access_token: tokens.access_token,
-                full_session: session.clone(),
-                pending_save: Some(session),
-                key_record: Some(prep.key_record),
-                link_cursor,
-                username: None,
-            }))));
         });
         self.link_task = Some(task.abort_handle());
     }
@@ -691,6 +673,49 @@ impl Client {
         self.emit(ClientEvent::Account(self.account_info()));
         self.emit(ClientEvent::LoggedOut);
     }
+}
+
+pub(super) struct ApprovedJoin {
+    pub session: Session,
+    pub key_record: Vec<u8>,
+    pub cursor: Option<String>,
+}
+
+/// The same fingerprint-bound join for the screens and an operator's stand profile.
+pub(super) async fn approved_join(
+    grpc: &crate::grpc::GrpcClient,
+    show_code: impl FnOnce(String),
+) -> anyhow::Result<ApprovedJoin> {
+    use anyhow::Context;
+    let prep = tokio::task::spawn_blocking(crate::auth::prepare_join).await??;
+    crate::grpc::submit_join_request(grpc, &prep.request)
+        .await
+        .context("The server did not take the request")?;
+    show_code(prep.qr);
+    let mut session = prep.session_secrets;
+    let tokens = crate::auth::wait_for_approval(grpc, &session).await?;
+    let cursor = construct_core::session_token::start_cursor(&tokens.access_token);
+    session.user_id = tokens.user_id;
+    session.access_token = tokens.access_token;
+    session.refresh_token = tokens.refresh_token;
+    session.expires_at = tokens.expires_at;
+    Ok(ApprovedJoin {
+        session,
+        key_record: prep.key_record,
+        cursor,
+    })
+}
+
+pub(super) fn keep_link_keys(
+    store: &crate::local_store::LocalStore,
+    record: &[u8],
+    cursor: Option<&str>,
+) -> anyhow::Result<()> {
+    store.secure_save(crate::prekeys::KEY_RECORD, record)?;
+    if let Some(cursor) = cursor {
+        store.save_stream_cursor(cursor)?;
+    }
+    Ok(())
 }
 
 /// How long a sign-out or a deletion waits for the server before going on.

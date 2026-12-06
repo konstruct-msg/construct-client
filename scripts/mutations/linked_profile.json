@@ -1,0 +1,101 @@
+[
+  {
+    "name": "profile name ignored",
+    "file": "crates/construct-client/src/client/linked_profile.rs",
+    "find": "format!(\"construct-linked-{name}\")",
+    "replace": "\"construct-tui\"",
+    "tests": [
+      "linked_profiles_lock"
+    ]
+  },
+  {
+    "name": "follow redirected profile",
+    "file": "crates/construct-client/src/client/linked_profile.rs",
+    "find": "dir.symlink_metadata()?.is_dir()",
+    "replace": "dir.is_dir()",
+    "tests": [
+      "linked_profile_rejects"
+    ]
+  },
+  {
+    "name": "use plaintext store key on disk",
+    "file": "crates/construct-client/src/local_data.rs",
+    "find": "self.create_store(false)?\n            .context(\"this profile",
+    "replace": "self.create_store(true)?\n            .context(\"this profile",
+    "tests": [
+      "linked_store_has_no"
+    ]
+  },
+  {
+    "name": "omit approved keys",
+    "file": "crates/construct-client/src/client/linked_profile.rs",
+    "find": "keep_link_keys(&store, &join.key_record, join.cursor.as_deref())?;",
+    "replace": "let _ = (&store, &join.key_record, join.cursor.as_deref());",
+    "tests": [
+      "linked_approval_restores"
+    ]
+  },
+  {
+    "name": "allow unapproved request",
+    "file": "crates/construct-client/src/local_store/incoming_text.rs",
+    "find": "&& requested_peer == permitted_peer",
+    "replace": "&& !requested_peer.is_empty()",
+    "tests": [
+      "linked_window_reads"
+    ]
+  },
+  {
+    "name": "ignore block",
+    "file": "crates/construct-client/src/local_store/incoming_text.rs",
+    "find": "c.is_contact && !c.is_blocked",
+    "replace": "c.is_contact",
+    "tests": [
+      "linked_window_reads"
+    ]
+  },
+  {
+    "name": "allow own copies",
+    "file": "crates/construct-client/src/local_store/incoming_text.rs",
+    "find": "row.is_sent_by_me\n                    || row.from_user_id",
+    "replace": "row.from_user_id",
+    "tests": [
+      "linked_window_reads"
+    ]
+  },
+  {
+    "name": "trust chat instead of sender",
+    "file": "crates/construct-client/src/local_store/incoming_text.rs",
+    "find": "|| row.from_user_id != permitted_peer",
+    "replace": "",
+    "tests": [
+      "linked_window_reads"
+    ]
+  },
+  {
+    "name": "allow wrong recipient",
+    "file": "crates/construct-client/src/local_store/incoming_text.rs",
+    "find": "|| row.to_user_id != self.own_account",
+    "replace": "",
+    "tests": [
+      "linked_window_reads"
+    ]
+  },
+  {
+    "name": "return non-text caption",
+    "file": "crates/construct-client/src/local_store/incoming_text.rs",
+    "find": "|| row.content_type != 0",
+    "replace": "",
+    "tests": [
+      "linked_window_reads"
+    ]
+  },
+  {
+    "name": "hide storage failure",
+    "file": "crates/construct-client/src/local_store/incoming_text.rs",
+    "find": "messages_before(&chat.id, None, WINDOW)?",
+    "replace": "messages_before(&chat.id, None, WINDOW).unwrap_or_default()",
+    "tests": [
+      "linked_window_reads"
+    ]
+  }
+]
