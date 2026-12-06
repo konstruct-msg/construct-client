@@ -12,6 +12,7 @@ mod contacts;
 mod identity;
 mod inbound;
 mod launch;
+pub mod linked_profile;
 mod linking;
 mod lock;
 mod messages;

@@ -739,6 +739,7 @@ dependencies = [
  "prost-build",
  "rand 0.8.8",
  "rcgen",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -747,6 +748,7 @@ dependencies = [
  "sha2",
  "signature 2.2.0",
  "symphonia",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -793,6 +795,15 @@ dependencies = [
  "uniffi",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "construct-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "construct-client",
+ "tokio",
 ]
 
 [[package]]

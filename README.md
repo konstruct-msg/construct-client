@@ -33,4 +33,7 @@ This is client/E2E traffic (including crypto, receipts and directory lookups), n
 latency or a capacity claim. Admission failures stop a load run; never disable production gates
 or switch to identified sends to make a benchmark pass. Keep each account's HOME and logs private.
 
+Pilot 389: [`construct-mcp pair --profile`](crates/construct-mcp/README.md) pairs a separate,
+OS-keyring-backed test profile in an operator terminal. No model or MCP transport runs yet.
+
 Licensed under MPL-2.0.

@@ -1,0 +1,12 @@
+[package]
+name = "construct-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+description = "Operator-side linked profile setup for the Konstruct MCP pilot"
+
+[dependencies]
+anyhow = "1"
+construct-client = { path = "../construct-client", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
