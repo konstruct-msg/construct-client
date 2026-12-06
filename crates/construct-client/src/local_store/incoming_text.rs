@@ -14,7 +14,7 @@ pub struct IncomingText {
 }
 
 /// A bounded recent transcript window, not a cursor or a complete inbox.
-const WINDOW: u32 = 10;
+pub const INCOMING_TEXT_WINDOW: u32 = 10;
 
 impl LocalStore {
     /// Read at most `limit` eligible incoming texts from the latest ten rows of this chat.
@@ -26,25 +26,18 @@ impl LocalStore {
         requested_peer: &str,
         limit: u32,
     ) -> Result<Vec<IncomingText>> {
-        ensure!((1..=WINDOW).contains(&limit), "invalid text window");
+        ensure!(
+            (1..=INCOMING_TEXT_WINDOW).contains(&limit),
+            "invalid text window"
+        );
+        self.require_permitted_contact(grant, requested_peer)?;
         let permitted_peer = grant.account_id();
-        ensure!(
-            !self.own_account.is_empty()
-                && requested_peer == permitted_peer
-                && permitted_peer != self.own_account,
-            "peer not permitted"
-        );
-        // Not is_blocked(): for normal delivery its unknown/error fallback is deliberately open.
-        ensure!(
-            self.store
-                .contact(permitted_peer)?
-                .is_some_and(|c| c.is_contact && !c.is_blocked),
-            "peer not permitted"
-        );
         let Some(chat) = self.store.chat_for_peer(permitted_peer)? else {
             return Ok(Vec::new());
         };
-        let rows = self.store.messages_before(&chat.id, None, WINDOW)?;
+        let rows = self
+            .store
+            .messages_before(&chat.id, None, INCOMING_TEXT_WINDOW)?;
         let mut result: Vec<_> = rows
             .into_iter()
             .rev()
@@ -70,6 +63,28 @@ impl LocalStore {
             .collect();
         result.reverse();
         Ok(result)
+    }
+
+    pub(crate) fn require_permitted_contact(
+        &self,
+        grant: &crate::linked_profile::PermittedPeer,
+        requested_peer: &str,
+    ) -> Result<()> {
+        let permitted_peer = grant.account_id();
+        ensure!(
+            !self.own_account.is_empty()
+                && requested_peer == permitted_peer
+                && permitted_peer != self.own_account,
+            "peer not permitted"
+        );
+        // Not is_blocked(): for normal delivery its unknown/error fallback is deliberately open.
+        ensure!(
+            self.store
+                .contact(permitted_peer)?
+                .is_some_and(|c| c.is_contact && !c.is_blocked),
+            "peer not permitted"
+        );
+        Ok(())
     }
 }
 

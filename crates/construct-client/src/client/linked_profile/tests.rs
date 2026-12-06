@@ -85,11 +85,8 @@ fn linked_approval_restores_the_session_key_record_and_starting_cursor() {
     .unwrap();
     drop(data);
     let data = DataDir::open_with(tmp.path(), keys).unwrap();
-    let store = LocalStore::new(data.open_store().unwrap().unwrap(), "");
-    let restored: crate::config::Session = store
-        .load_state(SESSION_KEY, CfeMessageType::ClientAuthSession)
-        .unwrap()
-        .unwrap();
+    let (store, restored) =
+        super::super::auth::saved_account(data.open_linked_store().unwrap()).unwrap();
     assert_eq!(restored.device_id, id);
     assert_eq!(
         store.secure_load(crate::prekeys::KEY_RECORD).unwrap(),
@@ -126,4 +123,23 @@ fn linked_store_has_no_key_file_fallback_and_pair_never_replaces_one() {
         b"private"
     );
     assert!(!tmp.path().join("store.key").exists());
+}
+
+#[test]
+fn linked_restore_rejects_a_shell_store_with_a_key_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = DataDir::open_with(tmp.path(), KeyStore::Absent).unwrap();
+    let store = data.create_store(true).unwrap().unwrap();
+    store.put("sentinel", b"private").unwrap();
+    drop(store);
+    assert!(data.open_linked_store().is_err());
+    assert_eq!(
+        data.open_store()
+            .unwrap()
+            .unwrap()
+            .get("sentinel")
+            .unwrap()
+            .unwrap(),
+        b"private"
+    );
 }

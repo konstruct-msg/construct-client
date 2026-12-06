@@ -21,7 +21,7 @@ use crate::proto::services::v1::{
 };
 use construct_core::rule_state::stream_cursor;
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 
 /// Commands sent **to** the stream handler from the app.
 #[derive(Debug)]
@@ -149,17 +149,37 @@ impl CursorTracker {
     }
 }
 
-pub fn spawn_stream_worker(
+// Update the disclosure gate before queueing an event for the engine or UI.
+struct StreamEvents {
+    tx: mpsc::Sender<StreamEvent>,
+    access: Option<crate::linked_profile::ReadAccess>,
+}
+
+impl StreamEvents {
+    async fn send(&self, event: StreamEvent) -> Result<(), mpsc::error::SendError<StreamEvent>> {
+        if let Some(access) = &self.access {
+            access.observe(&event);
+        }
+        self.tx.send(event).await.inspect_err(|_| {
+            if let Some(access) = &self.access {
+                access.close();
+            }
+        })
+    }
+}
+
+pub(crate) fn spawn_stream_worker(
     client: GrpcClient,
     subscribed_users: Vec<String>,
     cursor: CursorTracker,
+    access: Option<crate::linked_profile::ReadAccess>,
 ) -> (mpsc::Sender<StreamCmd>, mpsc::Receiver<StreamEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<StreamCmd>(64);
-    let (event_tx, event_rx) = mpsc::channel::<StreamEvent>(256);
+    let (tx, event_rx) = mpsc::channel::<StreamEvent>(256);
+    let event_tx = StreamEvents { tx, access };
 
     tokio::spawn(async move {
-        if let Err(e) = run_worker(client, subscribed_users, cursor, cmd_rx, event_tx.clone()).await
-        {
+        if let Err(e) = run_worker(client, subscribed_users, cursor, cmd_rx, &event_tx).await {
             warn!("stream worker exited: {e:#}");
         }
         let _ = event_tx.send(StreamEvent::Disconnected).await;
@@ -173,7 +193,7 @@ async fn run_worker(
     mut subscribed_users: Vec<String>,
     cursor: CursorTracker,
     mut cmd_rx: mpsc::Receiver<StreamCmd>,
-    event_tx: mpsc::Sender<StreamEvent>,
+    event_tx: &StreamEvents,
 ) -> anyhow::Result<()> {
     let mut attempt: u32 = 0;
 
@@ -207,8 +227,7 @@ async fn run_worker(
             Err(e) if e.is_unauthenticated() => {
                 warn!("MessageStream unauthenticated — not wiping keys");
                 let _ = event_tx.send(StreamEvent::AuthRequired).await;
-                if wait_backoff(&mut cmd_rx, &mut subscribed_users, &event_tx, &mut attempt).await?
-                {
+                if wait_backoff(&mut cmd_rx, &mut subscribed_users, event_tx, &mut attempt).await? {
                     return Ok(());
                 }
                 continue;
@@ -227,8 +246,7 @@ async fn run_worker(
                         disruptions,
                     );
                 }
-                if wait_backoff(&mut cmd_rx, &mut subscribed_users, &event_tx, &mut attempt).await?
-                {
+                if wait_backoff(&mut cmd_rx, &mut subscribed_users, event_tx, &mut attempt).await? {
                     return Ok(());
                 }
                 continue;
@@ -290,7 +308,7 @@ async fn run_worker(
                         live = false;
                         continue;
                     };
-                    dispatch_incoming(frame, &event_tx).await;
+                    dispatch_incoming(frame, event_tx).await;
                 }
             }
         }
@@ -305,7 +323,7 @@ async fn run_worker(
             disruptions,
         );
         let _ = event_tx.send(StreamEvent::Disconnected).await;
-        if wait_backoff(&mut cmd_rx, &mut subscribed_users, &event_tx, &mut attempt).await? {
+        if wait_backoff(&mut cmd_rx, &mut subscribed_users, event_tx, &mut attempt).await? {
             return Ok(());
         }
     }
@@ -333,7 +351,7 @@ fn now_ms() -> i64 {
 async fn wait_backoff(
     cmd_rx: &mut mpsc::Receiver<StreamCmd>,
     subscribed_users: &mut Vec<String>,
-    event_tx: &mpsc::Sender<StreamEvent>,
+    event_tx: &StreamEvents,
     attempt: &mut u32,
 ) -> anyhow::Result<bool> {
     let delay = backoff_delay(*attempt);
@@ -367,7 +385,7 @@ fn backoff_delay(attempt: u32) -> Duration {
     Duration::from_secs_f64((base + jitter).max(0.2))
 }
 
-async fn dispatch_incoming(frame: bytes::Bytes, event_tx: &mpsc::Sender<StreamEvent>) {
+async fn dispatch_incoming(frame: bytes::Bytes, event_tx: &StreamEvents) {
     let (msg, _) = match decode_frame(frame) {
         Ok(decoded) => decoded,
         Err(e) => {
@@ -510,7 +528,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_routes_mailbox_gap() {
-        let (event_tx, mut event_rx) = mpsc::channel::<StreamEvent>(1);
+        let (tx, mut event_rx) = mpsc::channel::<StreamEvent>(1);
+        let event_tx = StreamEvents { tx, access: None };
         let resp = MessageStreamResponse {
             response: Some(message_stream_response::Response::MailboxGap(MailboxGap {
                 after_cursor: "1700000000000-0".to_string(),
@@ -530,6 +549,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dispatch_closes_disclosure_before_waiting_for_a_full_event_queue() {
+        let access = crate::linked_profile::ReadAccess::new("account", "device");
+        let (tx, mut rx) = mpsc::channel::<StreamEvent>(1);
+        let sink = StreamEvents {
+            tx,
+            access: Some(access.clone()),
+        };
+
+        let heartbeat = MessageStreamResponse {
+            response: Some(message_stream_response::Response::HeartbeatAck(
+                HeartbeatAck {
+                    timestamp: 1,
+                    server_timestamp: 2,
+                },
+            )),
+            ..Default::default()
+        };
+        dispatch_incoming(encode_frame(&heartbeat.encode_to_vec()), &sink).await;
+        assert!(access.require_stream().is_ok());
+
+        let gap = MessageStreamResponse {
+            response: Some(message_stream_response::Response::MailboxGap(MailboxGap {
+                after_cursor: "1-0".into(),
+                resumes_at: "2-0".into(),
+            })),
+            ..Default::default()
+        };
+        let delivery = dispatch_incoming(encode_frame(&gap.encode_to_vec()), &sink);
+        tokio::pin!(delivery);
+        tokio::select! {
+            biased;
+            () = &mut delivery => panic!("gap must not fit in the full event queue"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(
+            access.require_stream().is_err(),
+            "pending delivery must not delay denial"
+        );
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::Heartbeat { .. })));
+        delivery.await;
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::MailboxGap(_))));
+    }
+
     #[test]
     fn backoff_caps_at_sixty() {
         let seq: Vec<u64> = (0..10).map(backoff_base_secs).collect();
@@ -540,7 +603,8 @@ mod tests {
     #[tokio::test]
     async fn shutdown_aborts_backoff() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<StreamCmd>(4);
-        let (event_tx, mut event_rx) = mpsc::channel::<StreamEvent>(4);
+        let (tx, mut event_rx) = mpsc::channel::<StreamEvent>(4);
+        let event_tx = StreamEvents { tx, access: None };
         let mut ids = Vec::new();
         let mut attempt = 6; // 60s without interrupt
         let wait = wait_backoff(&mut cmd_rx, &mut ids, &event_tx, &mut attempt);
@@ -573,7 +637,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_routes_heartbeat_ack() {
-        let (event_tx, mut event_rx) = mpsc::channel::<StreamEvent>(1);
+        let (tx, mut event_rx) = mpsc::channel::<StreamEvent>(1);
+        let event_tx = StreamEvents { tx, access: None };
         let resp = MessageStreamResponse {
             response: Some(message_stream_response::Response::HeartbeatAck(
                 HeartbeatAck {
@@ -603,7 +668,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_routes_stream_error() {
-        let (event_tx, mut event_rx) = mpsc::channel::<StreamEvent>(1);
+        let (tx, mut event_rx) = mpsc::channel::<StreamEvent>(1);
+        let event_tx = StreamEvents { tx, access: None };
         let resp = MessageStreamResponse {
             response: Some(message_stream_response::Response::Error(MessageError {
                 message_id: "msg-1".to_string(),

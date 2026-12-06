@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 mod incoming_text;
-pub use incoming_text::IncomingText;
+pub use incoming_text::{INCOMING_TEXT_WINDOW, IncomingText};
 
 // ── What the screens read ─────────────────────────────────────────────────────
 
@@ -524,6 +524,14 @@ impl LocalStore {
             return notice;
         }
         rule_state::decode_mailbox_gap(&kept)
+    }
+
+    /// For disclosure, an unreadable notice is not evidence that there is no gap.
+    pub(crate) fn require_no_mailbox_gap(&self) -> Result<()> {
+        let notice: Option<crate::mailbox_gap::Notice> =
+            self.load_state(MAILBOX_GAP_KEY, CfeMessageType::MailboxGapNotice)?;
+        anyhow::ensure!(notice.and_then(|n| n.interval()).is_none(), "mailbox gap");
+        Ok(())
     }
 
     pub fn set_mailbox_gap(&self, notice: &crate::mailbox_gap::Notice) -> Result<()> {

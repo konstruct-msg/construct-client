@@ -181,18 +181,31 @@ pub async fn unblock_user(client: &GrpcClient, user_id: &str) -> Result<(), Grpc
 /// `UserService.GetBlockedUsers`: everyone this account blocks on the server, from any of its
 /// devices. The user id is left empty — the caller's own list, as iOS asks it.
 pub async fn blocked_users(client: &GrpcClient) -> Result<Vec<String>, GrpcError> {
+    let resp = blocked_users_response(client).await?;
+    if resp.has_more {
+        tracing::warn!("the server's block list has more than one page: the rest is not read");
+    }
+    Ok(resp.blocked_users.into_iter().map(|b| b.user_id).collect())
+}
+
+/// Disclosure cannot treat a truncated block list as authority.
+pub(crate) async fn complete_blocked_users(client: &GrpcClient) -> Result<Vec<String>, GrpcError> {
+    let resp = blocked_users_response(client).await?;
+    if resp.has_more || resp.blocked_users.len() != resp.total_count as usize {
+        return Err(GrpcError::transport("incomplete block list"));
+    }
+    Ok(resp.blocked_users.into_iter().map(|b| b.user_id).collect())
+}
+
+async fn blocked_users_response(client: &GrpcClient) -> Result<GetBlockedUsersResponse, GrpcError> {
     let bytes = client
         .unary(
             paths::USER_BLOCKED,
             &GetBlockedUsersRequest::default().encode_to_vec(),
         )
         .await?;
-    let resp = GetBlockedUsersResponse::decode(bytes.as_slice())
-        .map_err(|e| GrpcError::transport(format!("GetBlockedUsers decode: {e}")))?;
-    if resp.has_more {
-        tracing::warn!("the server's block list has more than one page: the rest is not read");
-    }
-    Ok(resp.blocked_users.into_iter().map(|b| b.user_id).collect())
+    GetBlockedUsersResponse::decode(bytes.as_slice())
+        .map_err(|e| GrpcError::transport(format!("GetBlockedUsers decode: {e}")))
 }
 
 /// `UserService.SetDiscoverable`: whether `FindUser` finds us by username.

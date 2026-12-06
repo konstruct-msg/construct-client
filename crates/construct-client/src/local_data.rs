@@ -108,6 +108,15 @@ impl DataDir {
             .context("this profile requires a working OS key store")
     }
 
+    pub(crate) fn open_linked_store(&self) -> Result<Store> {
+        anyhow::ensure!(
+            self.existing() == Some(KeyKeeping::KeyStore),
+            "linked profile requires a paired OS-keyring store"
+        );
+        self.open_store()?
+            .context("linked profile key requires interactive unlock")
+    }
+
     fn store_path(&self) -> PathBuf {
         self.dir.join(STORE_FILE)
     }

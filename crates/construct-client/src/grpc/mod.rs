@@ -15,6 +15,7 @@
 //! - [`auth`] / [`keys`] / [`users`] — typed RPCs
 
 mod account;
+pub(crate) use account::complete_blocked_users;
 mod auth;
 mod client;
 mod connection;

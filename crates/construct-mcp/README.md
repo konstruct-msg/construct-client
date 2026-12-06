@@ -1,6 +1,11 @@
 # Operator setup for pilot 389
 
-This binary **only pairs** a new, dedicated test device. It is not yet a server for Codex or Claude Code. Do not register the pairing command as an MCP tool. Use test accounts, a separate local OS user if needed, and an operator terminal (not a recorded session).
+This is an experimental pilot for **dedicated test accounts only**. Local tests cover the
+read boundary and the stdio protocol separately; pairing with a native OS keyring and
+delivery through the live connector are not yet verified end to end. Do not connect real chats.
+
+Pair in an operator terminal (not a recorded session); never register `pair` as an MCP command.
+Use a separate local OS user if needed.
 
 1. Build with `cargo build -p construct-mcp`. Use a client build that already trusts the test deployment; never add a test pin to a release or take a pin from the relay at runtime.
 2. Pick a fresh name (1–48 lowercase ASCII letters, digits or hyphens). Run `construct-mcp pair --profile pilot` once. Without configuration it prints the expected file path and stops **before** network or key-store access. The directory is `<local data dir>/construct-linked-pilot`, not the desktop/TUI profile. On Linux this is beneath `$XDG_DATA_HOME` (normally `~/.local/share`).
@@ -13,4 +18,24 @@ This binary **only pairs** a new, dedicated test device. It is not yet a server 
 
 There is no password/key option via arguments, environment or stdin and no key-file fallback. The OS keyring and directory lock are per profile; they are not a sandbox against another program running as the same user. Do not change the endpoint of a paired profile to point at another deployment.
 
-The companion client API selects plain received text from at most the latest ten transcript rows, using the operator grant, current contact/block state and stored sender/recipient. It returns IDs and text only. It is **not** a public offline read command. Before exposing this to a host, a live adapter must enforce connection status, pause, revocation and the current grant at disclosure; changed policy or an unavailable store must never open the cache.
+## Reading on the stand
+
+`construct-mcp serve --profile pilot` restores the same profile with the normal device
+sign-in and message stream. It does not import history or expose a send tool. The device is
+still an ordinary linked device on the network; only the **MCP output** is narrowed.
+
+- `list_contacts()` returns the single granted contact ID, not an address book.
+- `read_messages(peer_id, limit)` accepts integer limits from 1 through 10 (default 10).
+  It returns IDs and untrusted incoming plain text from at most the latest ten transcript rows.
+  Own copies, other chats, attachments and blocked peers are not disclosed.
+- Each tool call needs a confirmed stream and fresh, direct, authenticated block and device
+  list reads. A connection error, auth transition or observed mailbox gap stops disclosure;
+  neither an unavailable store nor an unavailable server yields empty history. A heartbeat
+  confirms connectivity, not that every pending message has been received.
+- To pause, **stop the local process**. Start it again only after checking the stand and
+  profile. A change to `config.json` while the process runs is a refusal, not a way to hot
+  switch chats. The profile also refuses to read with an open saved mailbox-gap notice.
+- Revoke on the primary device; revocation cannot recall text already released to the host.
+  Use only a disposable build restricted to the authorized test endpoint and trust key.
+  Do not point the command at production, reuse a Desktop/TUI profile, or configure a live
+  assistant host before the deterministic test driver has checked the stand.

@@ -106,8 +106,12 @@ impl Client {
         self.store = Some(read_storage);
         self.contact_ids = contact_ids.clone();
 
-        let (stream_tx, stream_rx) =
-            spawn_stream_worker(self.grpc.clone(), contact_ids.clone(), cursor.clone());
+        let (stream_tx, stream_rx) = spawn_stream_worker(
+            self.grpc.clone(),
+            contact_ids.clone(),
+            cursor.clone(),
+            self.linked_access.clone(),
+        );
         self.stream_tx = Some(stream_tx);
 
         // Sealed sends and the server's trust material go on a connection that never carries
@@ -153,10 +157,12 @@ impl Client {
         // AppLaunched triggers the session GC / prewarm sweep.
         orch_handle.send(construct_core::orchestration::actions::IncomingEvent::AppLaunched);
         self.orch_handle = Some(orch_handle.clone());
-        self.profile_chores(avatars);
-        self.publish_device_description(false);
-        self.start_history_listener(std::time::Duration::ZERO);
-        self.seed_stickers();
+        if self.linked_access.is_none() {
+            self.profile_chores(avatars);
+            self.publish_device_description(false);
+            self.start_history_listener(std::time::Duration::ZERO);
+            self.seed_stickers();
+        }
         self.provision_veil();
         if let Some(store) = self.store.clone() {
             self.block_sync = Some(crate::block_sync::spawn(

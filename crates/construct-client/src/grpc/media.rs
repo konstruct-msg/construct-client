@@ -200,6 +200,10 @@ pub(crate) async fn server_streaming(
         )));
     }
     check_grpc_status(response.headers())?;
+    let status_in_headers = response
+        .headers()
+        .get("grpc-status")
+        .is_some_and(|s| s == "0");
 
     let mut recv = response.into_body();
     let mut frames = BytesMut::new();
@@ -215,15 +219,58 @@ pub(crate) async fn server_streaming(
             on_message(message)?;
         }
     }
-    if let Ok(Some(trailers)) = recv.trailers().await {
-        check_grpc_status(&trailers)?;
-    }
+    let trailers = recv.trailers().await.map_err(GrpcError::transport)?;
+    require_successful_end(status_in_headers, trailers.as_ref())?;
     if !frames.is_empty() {
         return Err(GrpcError::transport(format!(
             "'{path}': cut off mid-message"
         )));
     }
     Ok(())
+}
+
+// A decoded data frame is not proof the server completed the call. In particular a
+// partial ListDevices reply must not authorize disclosure.
+fn require_successful_end(
+    header_ok: bool,
+    trailers: Option<&http::HeaderMap>,
+) -> Result<(), GrpcError> {
+    if let Some(trailers) = trailers {
+        check_grpc_status(trailers)?;
+    }
+    if header_ok
+        || trailers
+            .and_then(|t| t.get("grpc-status"))
+            .is_some_and(|s| s == "0")
+    {
+        Ok(())
+    } else {
+        Err(GrpcError::transport(
+            "server stream ended without grpc-status",
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn server_stream_must_end_with_explicit_grpc_success() {
+    let mut trailers = http::HeaderMap::new();
+    assert!(require_successful_end(false, None).is_err());
+    assert!(require_successful_end(false, Some(&trailers)).is_err());
+    trailers.insert(
+        "grpc-status",
+        http::HeaderValue::from_static("not-a-status"),
+    );
+    assert!(require_successful_end(false, Some(&trailers)).is_err());
+    trailers.insert("grpc-status", http::HeaderValue::from_static("16"));
+    assert!(
+        require_successful_end(true, Some(&trailers))
+            .unwrap_err()
+            .is_unauthenticated()
+    );
+    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+    assert!(require_successful_end(false, Some(&trailers)).is_ok());
+    assert!(require_successful_end(true, None).is_ok());
 }
 
 /// The whole gRPC messages at the front of `buf`, taken out of it; a partial one stays.

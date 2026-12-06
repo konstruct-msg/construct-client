@@ -8,27 +8,27 @@
 //! `read_messages`; no write tool, no notifications, no model invocation. Stdout is
 //! strictly MCP JSON-RPC; stderr is diagnostics. The operator may stop it at any time.
 use std::io::{IsTerminal, stderr, stdin};
-use std::result::Result as StdResult;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use construct_client::{
-    linked_profile::{LinkedProfile, PermittedPeer},
-    local_store::IncomingText,
+    linked_profile::{LinkedProfile, LinkedSession},
+    local_store::{INCOMING_TEXT_WINDOW, IncomingText},
 };
 use rust_mcp_sdk::{
-    McpServer, RequestContext, ServerDetails, StdioTransport, ToMcpServerHandler, TransportOptions,
+    McpServer, StdioTransport, ToMcpServerHandler, TransportOptions,
     macros::{JsonSchema, mcp_tool},
     mcp_server::{McpServerOptions, ServerHandler, server_runtime},
     schema::{
-        CallToolRequestParams, CallToolResult, Implementation, ListToolsResult,
-        ListToolsResultCacheScope, PaginatedRequestParams, RpcError, ServerCapabilities,
-        ServerCapabilitiesTools, ServerResult, TextContent, schema_utils::CallToolError,
+        CallToolRequestParams, CallToolResult, Implementation, InitializeResult,
+        LATEST_PROTOCOL_VERSION, ListToolsResult, PaginatedRequestParams, RpcError,
+        ServerCapabilities, ServerCapabilitiesTools, TextContent, schema_utils::CallToolError,
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json;
-use tracing_subscriber::EnvFilter;
+
+#[cfg(test)]
+mod tests;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
     match cmd {
         "pair" => run_pair(&args).await,
         "serve" => run_serve(&args).await,
-        _ => bail!("unknown command: {cmd}"),
+        _ => bail!("usage: construct-mcp <pair|serve> --profile <name>"),
     }
 }
 
@@ -77,31 +77,19 @@ async fn run_serve(args: &[String]) -> Result<()> {
         "usage: construct-mcp serve --profile <name>"
     );
 
-    // Diagnostics to stderr; stdout must stay clean MCP JSON-RPC.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .with_writer(stderr)
-        .with_ansi(false)
-        .try_init();
+    // Do not install a tracing subscriber: ordinary client events and diagnostics can contain
+    // other chats, device IDs or server-provided error strings. None belong in a host session.
+    let source = LinkedProfile::open(name)
+        .and_then(LinkedProfile::start)
+        .map_err(|_| anyhow::anyhow!("could not restore the linked profile"))?;
+    serve(source).await
+}
 
-    let profile = LinkedProfile::open(name)?;
-    let grant = profile.permitted_peer().clone();
-
-    // Open the store the operator paired; do not re-pair or start any stream.
-    let data = profile.data;
-    let store = data
-        .open_store()?
-        .context("paired store not opened; run pair first")?;
-    let local_store = construct_client::local_store::LocalStore::new(store, "");
-
-    // Shared read-only state for tool handlers.
-    let state = Arc::new(ServerState {
-        grant,
-        store: local_store,
-    });
-
-    // Build MCP server with stdio transport.
-    let server_details = ServerDetails {
+async fn serve(source: impl ReadProfile) -> Result<()> {
+    let transport = StdioTransport::new(TransportOptions::default())
+        .map_err(|_| anyhow::anyhow!("stdio transport unavailable"))?;
+    let server_details = InitializeResult {
+        protocol_version: LATEST_PROTOCOL_VERSION.into(),
         server_info: Implementation {
             name: "Konstruct Linked Profile".into(),
             version: "0.1.0".into(),
@@ -123,31 +111,52 @@ async fn run_serve(args: &[String]) -> Result<()> {
         ),
     };
 
-    let transport = StdioTransport::new(TransportOptions::default())
-        .map_err(|e| anyhow::anyhow!("stdio transport: {e}"))?;
-    let handler = KonstructHandler { state };
+    let handler = KonstructHandler { source };
 
     let server: Arc<dyn McpServer> = server_runtime::create_server(McpServerOptions {
         server_details,
         transport,
         handler: handler.to_mcp_server_handler(),
         message_observer: None,
+        task_store: None,
+        client_task_store: None,
     });
 
     server
         .start()
         .await
-        .map_err(|e| anyhow::anyhow!("MCP server stopped: {e}"))?;
-    Ok(())
+        .map_err(|_| anyhow::anyhow!("MCP server stopped"))
 }
 
-struct ServerState {
-    grant: PermittedPeer,
-    store: construct_client::local_store::LocalStore,
+trait ReadProfile: Send + Sync + 'static {
+    fn permitted_contact(&self) -> impl Future<Output = Result<String>> + Send;
+    fn read_messages(
+        &self,
+        peer: &str,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<IncomingText>>> + Send;
 }
 
-struct KonstructHandler {
-    state: Arc<ServerState>,
+impl ReadProfile for LinkedSession {
+    async fn permitted_contact(&self) -> Result<String> {
+        LinkedSession::permitted_contact(self).await
+    }
+
+    async fn read_messages(&self, peer: &str, limit: u32) -> Result<Vec<IncomingText>> {
+        LinkedSession::read_messages(self, peer, limit).await
+    }
+}
+
+struct KonstructHandler<P> {
+    source: P,
+}
+
+fn profile_unavailable() -> CallToolError {
+    CallToolError::from_message("linked profile unavailable or request not permitted")
+}
+
+fn invalid_arguments() -> CallToolError {
+    CallToolError::from_message("invalid tool arguments")
 }
 
 // Tool definitions using mcp_tool macro
@@ -159,14 +168,15 @@ struct KonstructHandler {
     idempotent_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
-struct ListContactsTool {
-    #[serde(skip)]
-    _dummy: (),
-}
+#[serde(deny_unknown_fields)]
+struct ListContactsTool {}
 
 impl ListContactsTool {
-    fn call_tool(&self, handler: &KonstructHandler) -> Result<CallToolResult, CallToolError> {
-        let peer_id = handler.state.grant.account_id().to_string();
+    async fn call_tool(&self, source: &impl ReadProfile) -> Result<CallToolResult, CallToolError> {
+        let peer_id = source
+            .permitted_contact()
+            .await
+            .map_err(|_| profile_unavailable())?;
         let json = serde_json::json!({ "peer_ids": [peer_id] });
         Ok(CallToolResult::text_content(vec![TextContent::from(
             json.to_string(),
@@ -181,6 +191,7 @@ impl ListContactsTool {
     idempotent_hint = true
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ReadMessagesTool {
     peer_id: String,
     #[serde(default = "default_limit")]
@@ -188,17 +199,24 @@ struct ReadMessagesTool {
 }
 
 fn default_limit() -> u32 {
-    10
+    INCOMING_TEXT_WINDOW
 }
 
 impl ReadMessagesTool {
-    fn call_tool(&self, handler: &KonstructHandler) -> Result<CallToolResult, CallToolError> {
-        let limit = self.limit.clamp(1, 10);
-        let texts: Vec<IncomingText> = handler
-            .state
-            .store
-            .incoming_texts(&handler.state.grant, &self.peer_id, limit)
-            .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    fn requested_limit(&self) -> Result<u32, CallToolError> {
+        if (1..=INCOMING_TEXT_WINDOW).contains(&self.limit) {
+            Ok(self.limit)
+        } else {
+            Err(invalid_arguments())
+        }
+    }
+
+    async fn call_tool(&self, source: &impl ReadProfile) -> Result<CallToolResult, CallToolError> {
+        let limit = self.requested_limit()?;
+        let texts = source
+            .read_messages(&self.peer_id, limit)
+            .await
+            .map_err(|_| profile_unavailable())?;
 
         let msgs = texts
             .into_iter()
@@ -220,42 +238,37 @@ impl ReadMessagesTool {
 }
 
 #[async_trait::async_trait]
-impl ServerHandler for KonstructHandler {
+impl<P: ReadProfile> ServerHandler for KonstructHandler<P> {
     async fn handle_list_tools_request(
         &self,
         _params: Option<PaginatedRequestParams>,
-        _context: &RequestContext,
         _runtime: Arc<dyn McpServer>,
     ) -> std::result::Result<ListToolsResult, RpcError> {
         Ok(ListToolsResult {
             tools: vec![ListContactsTool::tool(), ReadMessagesTool::tool()],
             next_cursor: None,
             meta: None,
-            result_type: "complete".to_string(),
-            ttl_ms: 0,
-            cache_scope: ListToolsResultCacheScope::Private,
         })
     }
 
     async fn handle_call_tool_request(
         &self,
         params: CallToolRequestParams,
-        _context: &RequestContext,
         _runtime: Arc<dyn McpServer>,
-    ) -> std::result::Result<ServerResult, CallToolError> {
+    ) -> std::result::Result<CallToolResult, CallToolError> {
+        let arguments = serde_json::Value::Object(params.arguments.unwrap_or_default());
         match params.name.as_str() {
             "list_contacts" => {
-                let tool = ListContactsTool { _dummy: () };
-                tool.call_tool(self).map(ServerResult::from)
+                let args: ListContactsTool =
+                    serde_json::from_value(arguments).map_err(|_| invalid_arguments())?;
+                args.call_tool(&self.source).await
             }
             "read_messages" => {
-                let args = serde_json::from_value::<ReadMessagesTool>(serde_json::Value::Object(
-                    params.arguments.unwrap_or_default(),
-                ))
-                .map_err(|e| CallToolError::from_message(e.to_string()))?;
-                args.call_tool(self).map(ServerResult::from)
+                let args: ReadMessagesTool =
+                    serde_json::from_value(arguments).map_err(|_| invalid_arguments())?;
+                args.call_tool(&self.source).await
             }
-            _ => Err(CallToolError::unknown_tool(params.name)),
+            _ => Err(CallToolError::from_message("unknown tool")),
         }
     }
 }

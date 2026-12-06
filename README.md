@@ -34,8 +34,9 @@ latency or a capacity claim. Admission failures stop a load run; never disable p
 or switch to identified sends to make a benchmark pass. Keep each account's HOME and logs private.
 
 Pilot 389: [`construct-mcp pair --profile`](crates/construct-mcp/README.md) pairs a separate,
-OS-keyring-backed test profile in an operator terminal. No model or MCP transport runs yet.
-For the synthetic, read-only Codex / Claude Code connector stand (no account or server), see
+OS-keyring-backed test profile in an operator terminal. Its experimental `serve` command is
+read-only and not yet validated on the live stand. For the synthetic Codex / Claude Code
+connector stand (no account or server), see
 [`testing/mcp-stand`](testing/mcp-stand/README.md). It checks MCP, not message delivery.
 
 Licensed under MPL-2.0.

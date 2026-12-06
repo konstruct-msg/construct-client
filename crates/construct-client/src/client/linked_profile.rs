@@ -9,6 +9,10 @@ use serde::Deserialize;
 use super::auth::{SESSION_KEY, approved_join, keep_link_keys};
 use crate::{grpc::GrpcClient, local_data::DataDir, local_store::LocalStore};
 
+mod disclosure;
+pub use disclosure::LinkedSession;
+pub(crate) use disclosure::ReadAccess;
+
 /// A local policy file edited by the operator, not supplied by an MCP request.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,8 +46,10 @@ impl PermittedPeer {
 
 /// A named, locked profile. One local OS account owns its configuration and directory.
 pub struct LinkedProfile {
-    pub data: DataDir,
+    data: DataDir,
     settings: Settings,
+    config: PathBuf,
+    policy: Vec<u8>,
 }
 
 fn profile_dir(base: &Path, name: &str) -> Result<PathBuf> {
@@ -82,9 +88,9 @@ impl LinkedProfile {
         let data = DataDir::open(&dir)?;
         let config = dir.join("config.json");
         // JSON exception: this is operator-written configuration, not session state.
-        let mut settings: Settings = serde_json::from_slice(
-            &std::fs::read(&config).with_context(|| format!("configure {}", config.display()))?,
-        )?;
+        let policy =
+            std::fs::read(&config).with_context(|| format!("configure {}", config.display()))?;
+        let mut settings: Settings = serde_json::from_slice(&policy)?;
         let uri: http::Uri = settings.server.parse().context("invalid server URL")?;
         let authority = uri.authority().context("server URL needs a host")?;
         let host = authority.host();
@@ -102,7 +108,12 @@ impl LinkedProfile {
             "expected an explicit HTTPS server origin"
         );
         settings.server = format!("https://{authority}");
-        Ok(Self { data, settings })
+        Ok(Self {
+            data,
+            settings,
+            config,
+            policy,
+        })
     }
 
     /// The one operator-approved account. Knowing this ID does not authenticate a device.

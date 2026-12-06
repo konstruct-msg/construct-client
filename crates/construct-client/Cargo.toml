@@ -39,9 +39,6 @@ prost = "0.13"
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs"] }
-tokio-stream = "0.1"
-async-stream = "0.3"
-futures = "0.3"
 
 # Errors, config, storage
 anyhow = "1"

@@ -92,10 +92,66 @@
   {
     "name": "hide storage failure",
     "file": "crates/construct-client/src/local_store/incoming_text.rs",
-    "find": "messages_before(&chat.id, None, WINDOW)?",
-    "replace": "messages_before(&chat.id, None, WINDOW).unwrap_or_default()",
+    "find": "messages_before(&chat.id, None, INCOMING_TEXT_WINDOW)?",
+    "replace": "messages_before(&chat.id, None, INCOMING_TEXT_WINDOW).unwrap_or_default()",
     "tests": [
       "linked_window_reads"
     ]
+  },
+  {
+    "name": "disclose before heartbeat or after it stalls",
+    "file": "crates/construct-client/src/client/linked_profile/disclosure.rs",
+    "find": "matches!(*stream, StreamAccess::Confirmed(ack) if ack.elapsed() < HEARTBEAT_INTERVAL * 2)",
+    "replace": "!matches!(*stream, StreamAccess::Closed)",
+    "tests": ["cached_text_needs_both_stream", "persisted_gap_and_stalled_stream"]
+  },
+  {
+    "name": "trust cached access on server refusal",
+    "file": "crates/construct-client/src/client/linked_profile/disclosure.rs",
+    "find": "confirmed.inspect_err(|_| self.gate.close())?;",
+    "replace": "let _ = confirmed;",
+    "tests": ["cached_text_needs_both_stream"]
+  },
+  {
+    "name": "accept another active device in the list",
+    "file": "crates/construct-client/src/client/linked_profile/disclosure.rs",
+    "find": "d.is_current && d.device_id == device && !d.is_primary",
+    "replace": "d.is_current && !d.is_primary",
+    "tests": ["the_server_must_list_this_active_link"]
+  },
+  {
+    "name": "reopen access on the next heartbeat after loss",
+    "file": "crates/construct-client/src/client/linked_profile/disclosure.rs",
+    "find": "if !matches!(*stream, StreamAccess::Closed)",
+    "replace": "if true",
+    "tests": ["stream_disruption_while_waiting"]
+  },
+  {
+    "name": "disclose after losing access during read",
+    "file": "crates/construct-client/src/client/linked_profile/disclosure.rs",
+    "find": "self.check_local_access()?;\n        Ok(value)",
+    "replace": "Ok(value)",
+    "tests": ["policy_change_or_pause_after_read_discards"]
+  },
+  {
+    "name": "accept an incomplete device response",
+    "file": "crates/construct-client/src/grpc/media.rs",
+    "find": "if header_ok\n        || trailers",
+    "replace": "if true\n        || trailers",
+    "tests": ["server_stream_must_end_with_explicit_grpc_success"]
+  },
+  {
+    "name": "wait for event delivery before closing access",
+    "file": "crates/construct-client/src/streaming.rs",
+    "find": "            access.observe(&event);",
+    "replace": "            if !matches!(event, StreamEvent::MailboxGap(_)) { access.observe(&event); }",
+    "tests": ["dispatch_closes_disclosure_before_waiting"]
+  },
+  {
+    "name": "restore linked profile with a file key",
+    "file": "crates/construct-client/src/local_data.rs",
+    "find": "self.existing() == Some(KeyKeeping::KeyStore),",
+    "replace": "self.existing().is_some(),",
+    "tests": ["linked_restore_rejects_a_shell_store"]
   }
 ]

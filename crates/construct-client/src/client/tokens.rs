@@ -66,6 +66,10 @@ impl Client {
             }
             Ask::Join => self.renewal_waiters.extend(answer),
             Ask::Start => {
+                // A new sign-in must not authorize output which began on the old session.
+                if let Some(access) = &self.linked_access {
+                    access.close();
+                }
                 self.renewal_waiters.extend(answer);
                 self.start_device_reauth(session);
             }

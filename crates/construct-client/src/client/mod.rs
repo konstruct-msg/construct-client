@@ -425,6 +425,7 @@ pub struct AccountInfo {
 /// The client's inbox: commands from the front end, and results from its own background work.
 enum Inbox {
     Command(ClientCommand),
+    StopLinked,
     Auth(AuthMsg),
     TokenRefresh(TokenRefreshMsg),
     /// MessageStream got gRPC 16 — refresh the bearer, do not wipe keys.
@@ -521,6 +522,7 @@ pub(crate) struct Client {
     inbox: mpsc::UnboundedSender<Inbox>,
     /// The data directory, locked while this client runs.
     data: Option<crate::local_data::DataDir>,
+    linked_access: Option<linked_profile::ReadAccess>,
     /// The account's store: its session, keys, sessions with peers, messages. Shared with the
     /// orchestrator task.
     store: Option<crate::local_store::LocalStore>,
@@ -597,6 +599,7 @@ impl Client {
             events,
             inbox,
             data: None,
+            linked_access: None,
             store: None,
             unlocked_by_passphrase: false,
             current_session: None,
@@ -634,6 +637,11 @@ impl Client {
         while let Some(message) = inbox.recv().await {
             match message {
                 Inbox::Command(command) => self.handle(command),
+                Inbox::StopLinked => {
+                    self.stop_session();
+                    self.stop_veil();
+                    break;
+                }
                 Inbox::Auth(msg) => self.apply_auth(msg),
                 Inbox::TokenRefresh(msg) => self.apply_token_refresh(msg),
                 Inbox::StreamAuthRequired => self.refresh_token_now(),

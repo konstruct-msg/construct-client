@@ -84,6 +84,17 @@ pub(crate) struct AuthSuccess {
 /// Where the session (keys and tokens) lives in the store.
 pub(super) const SESSION_KEY: &str = "account.session";
 
+/// Decode the saved session and address the opened store to its account, not its device.
+pub(super) fn saved_account(
+    store: construct_store::Store,
+) -> anyhow::Result<(crate::local_store::LocalStore, Session)> {
+    let store = crate::local_store::LocalStore::new(store, "");
+    let session: Session = store
+        .load_state(SESSION_KEY, CfeMessageType::ClientAuthSession)?
+        .ok_or_else(|| anyhow::anyhow!("the store holds no session"))?;
+    Ok((store.for_account(&session.user_id), session))
+}
+
 impl Client {
     /// Lock the data directory, once per process. Another shell holding it is a failure.
     pub(super) fn data_dir(&mut self) -> Result<&crate::local_data::DataDir, String> {
@@ -103,12 +114,9 @@ impl Client {
 
     /// Take `store` as this account's and read its session.
     fn adopt_store(&mut self, store: construct_store::Store) -> Result<Session, String> {
-        let store = crate::local_store::LocalStore::new(store, "");
-        let session: Session = store
-            .load_state(SESSION_KEY, CfeMessageType::ClientAuthSession)
-            .map_err(|e| format!("session unreadable: {e:#}"))?
-            .ok_or("the store holds no session")?;
-        self.store = Some(store.for_account(&session.user_id));
+        let (store, session) =
+            saved_account(store).map_err(|e| format!("session unreadable: {e:#}"))?;
+        self.store = Some(store);
         // Before anything is sent: with VEIL on, nothing leaves outside the tunnel.
         self.start_veil();
         Ok(session)
@@ -241,6 +249,10 @@ impl Client {
     /// one and was only offline, and under Auto it gave the route a single failure, never the
     /// second that moves it onto a front. The server refusing is reported at once.
     fn authenticate_saved(&self, session: Session) {
+        self.authenticate_saved_task(session);
+    }
+
+    pub(super) fn authenticate_saved_task(&self, session: Session) -> tokio::task::AbortHandle {
         let inbox = self.inbox.clone();
         let grpc = self.grpc.clone();
         let events = self.events.clone();
@@ -287,7 +299,8 @@ impl Client {
                 }
             };
             let _ = inbox.send(Inbox::Auth(msg));
-        });
+        })
+        .abort_handle()
     }
 
     /// Register a new account and device; steps arrive as [`ClientEvent::RegistrationStep`].
@@ -372,6 +385,9 @@ impl Client {
         match msg {
             AuthMsg::Success(success) => self.apply_auth_success(*success),
             AuthMsg::Failure(reason) => {
+                if let Some(access) = &self.linked_access {
+                    access.close();
+                }
                 let no_session = reason == NO_SESSION;
                 self.emit(ClientEvent::AuthFailed { reason, no_session });
             }
@@ -398,6 +414,12 @@ impl Client {
             link_cursor,
             username,
         } = success;
+        if let Some(access) = &self.linked_access
+            && !access.matches(&user_id, &device_id, &access_token)
+        {
+            access.close();
+            return self.fail("linked session identity changed".into());
+        }
         self.pending_username = username;
         self.pending_link = key_record.map(|record| (record, link_cursor));
         self.user_id = user_id;
@@ -534,7 +556,9 @@ impl Client {
         self.emit_launch_passphrase();
         self.emit(ClientEvent::Started(contacts));
         self.emit_mailbox_gap();
-        self.ensure_recovery_key();
+        if self.linked_access.is_none() {
+            self.ensure_recovery_key();
+        }
     }
 
     /// Protect a newly created session with a passphrase, save it, and start. Without a new
@@ -624,7 +648,10 @@ impl Client {
         });
     }
 
-    fn stop_session(&mut self) {
+    pub(super) fn stop_session(&mut self) {
+        if let Some(access) = &self.linked_access {
+            access.close();
+        }
         // Dropping the handle stops the orchestrator task; the stream worker is told.
         self.orch_handle = None;
         self.stop_history_listener();
@@ -650,7 +677,9 @@ impl Client {
         if let Err(e) = wiped {
             self.emit(ClientEvent::Notice(format!("Logout error: {e}")));
         }
-        if let Err(e) = config::clear_session() {
+        if self.linked_access.is_none()
+            && let Err(e) = config::clear_session()
+        {
             tracing::warn!(error = %e, "old session file not removed");
         }
         self.grpc.set_token(None);
