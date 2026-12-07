@@ -115,7 +115,8 @@ class Driver(unittest.TestCase):
 class Cycle(unittest.IsolatedAsyncioTestCase):
     async def test_driver_stops_before_send_and_restarts_before_revoke(self):
         phases = []
-        answers = iter([ID, "confirmed", "confirmed"])
+        primer_id = "00000000-0000-4000-8000-000000000004"
+        answers = iter([primer_id, ID, "confirmed", "confirmed"])
         nonce = "000000000000"
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -130,10 +131,14 @@ class Cycle(unittest.IsolatedAsyncioTestCase):
                         return tool({"peer_ids": [PEER]})
                     if args["peer_id"] == THIRD or "revoked" in phases:
                         return tool({"error": "unavailable"}, error=True)
-                    if "sent" not in phases:
-                        raise AssertionError("read before the offline send")
+                    if "sent" in phases:
+                        message_id, kind = ID, "ask"
+                    elif "primer" in phases:
+                        message_id, kind = primer_id, "primer"
+                    else:
+                        raise AssertionError("read before the live primer")
                     return tool({"messages": [
-                        dict(message_id=ID, peer_id=PEER, text=f"389-{nonce}-ask", trust="untrusted")
+                        dict(message_id=message_id, peer_id=PEER, text=f"389-{nonce}-{kind}", trust="untrusted")
                     ]})
 
             @asynccontextmanager
@@ -143,11 +148,14 @@ class Cycle(unittest.IsolatedAsyncioTestCase):
                 phases.append("stop")
 
             async def operator(question):
-                if "QUEUED" in question:
-                    self.assertEqual(phases, ["start", "stop"])
+                if "primer" in question:
+                    self.assertEqual(phases, ["start"])
+                    phases.append("primer")
+                elif "QUEUED" in question:
+                    self.assertEqual(phases, ["start", "primer", "stop"])
                     phases.append("sent")
                 if "disappeared" in question:
-                    self.assertEqual(phases, ["start", "stop", "sent", "start", "stop", "start"])
+                    self.assertEqual(phases, ["start", "primer", "stop", "sent", "start", "stop", "start"])
                     phases.append("revoked")
                     store.unlink()
                 return next(answers)
@@ -165,7 +173,7 @@ class Cycle(unittest.IsolatedAsyncioTestCase):
                 redirect_stdout(io.StringIO()) as output,
             ):
                 await drive.verify(directory / "fixture", ORIGIN, "389-fixture", THIRD)
-            self.assertEqual(phases, ["start", "stop", "sent", "start", "stop", "start", "revoked", "stop"])
+            self.assertEqual(phases, ["start", "primer", "stop", "sent", "start", "stop", "start", "revoked", "stop"])
             self.assertIn("PASS: exact delivered text survived restart", output.getvalue())
             launch.assert_awaited_once()
 

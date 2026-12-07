@@ -37,11 +37,13 @@ OS/architecture. Tests of the script can use `.invalid` and the RFC fixture publ
    and a fresh name beginning with `389-`. Pair it to Boris **before** sending the test
    message. Keep QR and credentials in the operator terminal only. The disposable probe
    can approve on Boris's primary with `--approve-stdin`; never pass the link in argv,
-   put it in a report or pipe it through the driver. Send one ordinary synthetic primer
-   from the granted account so it is a contact in the linked profile.
-3. Run the SDK driver. It first verifies the paired profile responds, then stops the
-   connector before asking the operator to send the test messages and enter Anna's
-   `QUEUED` UUID. It checks received ID **and** text, not the queue event alone.
+   put it in a report or pipe it through the driver.
+3. Run the SDK driver. It first opens the paired profile and asks for a synthetic online
+   primer while the connector is running. It matches the primer's received text and ID,
+   then stops the connector before asking for the measured offline send. For both, take
+   Anna's `QUEUED` UUID from the operator terminal: success is the receiver's exact
+   ID **and** text, not the queue event alone. Do not seed the primer before the
+   connector's first start; that did not establish the contact in the live run.
 
    ```sh
    uv run --offline --frozen --project testing/mcp-stand \
@@ -65,6 +67,19 @@ OS/architecture. Tests of the script can use `.invalid` and the RFC fixture publ
    local profiles. If anything fails, stop and preserve the private state for authorized
    cleanup. Do not retry by clearing homes or registering replacement accounts. Report
    only versions, counts and outcomes, not IDs, text, logs, QR or tokens.
+
+## Observed on the stand
+
+One cycle with client `9113b5a`, core `8bc2434`, protos `0f4ff0c` and native macOS
+keychain passed using synthetic text and a deterministic stdio driver. The first
+primer, sent before the connector's first start, reached the primary but was not
+readable over MCP; a second primer sent with the connector open was read exactly.
+After stopping the connector, the next message matched ID and text after reconnect
+and after restart. The third-peer request was refused and neither excluded control
+text was returned. After revocation, the primary still received a new message while
+the linked profile refused a live read, wiped its store and refused restart. All
+three newly created test accounts were deleted. No model or production run; Linux
+keyring, limits and load are not covered by this result.
 
 ## Local verification without an endpoint
 

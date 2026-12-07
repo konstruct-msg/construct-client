@@ -157,20 +157,29 @@ async def verify(exe, origin, name, third):
         raise StandError("pair this disposable profile before running the driver")
     server = parameters(exe, name)
 
-    print("Preflight: checking the already-paired profile. Seed the allowed contact first.")
+    tag = uuid.uuid4().hex[:12]
+    primer, text, other, own, after = (
+        f"389-{tag}-{kind}" for kind in ("primer", "ask", "other", "own", "after")
+    )
+    print("Preflight: opening the already-paired profile.")
     async with connector(server) as client:
+        print(f"Connector is running. Send Anna → Boris this synthetic primer now: {primer}")
+        primer_id = account_id(await prompt("Anna's QUEUED primer UUID: "))
+
         async def ready():
-            result = await client.call_tool("list_contacts", {})
-            if result.isError:
+            result = await read(client, peer)
+            if result.isError or not matches_message(messages(result, peer), primer_id, primer):
                 return False
-            if payload(result) != {"peer_ids": [peer]}:
+            contacts = await client.call_tool("list_contacts", {})
+            if contacts.isError:
+                return False
+            if payload(contacts) != {"peer_ids": [peer]}:
                 raise StandError("preflight returned a different grant")
             return True
 
-        await until(ready, "paired profile did not become ready")
-    # Leaving stdio_client shuts down its child. Do not send before pairing/preflight.
-    tag = uuid.uuid4().hex[:12]
-    text, other, own, after = (f"389-{tag}-{kind}" for kind in ("ask", "other", "own", "after"))
+        await until(ready, "exact online primer not readable through the paired profile")
+        print("Preflight: exact primer read confirmed.")
+    # Leaving stdio_client shuts down its child. Only now send the measured offline message.
     print(f"Connector stopped. Send these synthetic texts with the ordinary clients:\n"
           f"  Anna → Boris: {text}\n  Third → Boris: {other}\n  Boris → Anna: {own}")
     print("Confirm Boris got the first two, Anna got the own-copy control, and the connector stayed stopped.")

@@ -1,8 +1,9 @@
 # Operator setup for pilot 389
 
-This is an experimental pilot for **dedicated test accounts only**. Local tests cover the
-read boundary and the stdio protocol separately; pairing with a native OS keyring and
-delivery through the live connector are not yet verified end to end. Do not connect real chats.
+This is an experimental pilot for **dedicated test accounts only**. A single
+[authorized stand run](../../testing/mcp-linked/README.md) verified native macOS keychain
+pairing, exact linked delivery through MCP and revocation without a model. Linux keyring
+and real assistant-host runs are still unverified. Do not connect real chats.
 
 Pair in an operator terminal (not a recorded session); never register `pair` as an MCP command.
 Use a separate local OS user if needed.
