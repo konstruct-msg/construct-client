@@ -114,6 +114,9 @@ code. Use only synthetic text and report outcomes, not host transcripts.
 The linked device was revoked, its store and Keychain item were removed, and all
 three test accounts were deleted. No real chats, send tools or production access.
 
+For the next run, use the [six-pair human workflow worksheet](workflow.md). It starts
+at primary receipt and times Boris's work, not just model invocation.
+
 ## Local verification without an endpoint
 
 ```sh
