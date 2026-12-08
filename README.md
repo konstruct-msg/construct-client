@@ -35,9 +35,9 @@ or switch to identified sends to make a benchmark pass. Keep each account's HOME
 
 Pilot 389: [`construct-mcp pair --profile`](crates/construct-mcp/README.md) pairs a separate,
 OS-keyring-backed test profile in an operator terminal. Its experimental `serve` command is
-read-only. One [live test cycle](testing/mcp-linked/README.md) passed with synthetic messages;
-this is not release or assistant-host validation. For the synthetic Codex / Claude Code
-connector stand (no account or server), see
+read-only. The [live stand](testing/mcp-linked/README.md) passed a deterministic cycle and
+one synthetic read in each of Codex CLI and Claude Code. This is not release validation.
+For the synthetic SDK stand (no account or server), see
 [`testing/mcp-stand`](testing/mcp-stand/README.md). It checks MCP, not message delivery.
 
 Licensed under MPL-2.0.

@@ -2,8 +2,10 @@
 
 This is an experimental pilot for **dedicated test accounts only**. A single
 [authorized stand run](../../testing/mcp-linked/README.md) verified native macOS keychain
-pairing, exact linked delivery through MCP and revocation without a model. Linux keyring
-and real assistant-host runs are still unverified. Do not connect real chats.
+pairing, exact linked delivery through MCP and revocation without a model. A separate
+synthetic host run passed in Codex CLI and Claude Code. Linux keyring remains unverified.
+Do not connect real chats: MCP output enters the assistant host and may be sent to its
+model provider or retained by the host. Revoking the device does not recall that copy.
 
 Pair in an operator terminal (not a recorded session); never register `pair` as an MCP command.
 Use a separate local OS user if needed.

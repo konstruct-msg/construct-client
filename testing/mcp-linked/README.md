@@ -81,6 +81,39 @@ the linked profile refused a live read, wiped its store and refused restart. All
 three newly created test accounts were deleted. No model or production run; Linux
 keyring, limits and load are not covered by this result.
 
+## Assistant-host comparison
+
+A separate authorized cycle at client `b364d5c` used three fresh accounts and a
+native macOS Keychain profile. Only after an online primer was read exactly did
+we stop the connector and send the synthetic question. Each host used the same
+two read-only tools. With no question pasted into the prompt, both called
+`list_contacts` and `read_messages` and answered correctly.
+
+| Host | MCP request | Same question pasted, no MCP |
+| --- | ---: | ---: |
+| Claude Code 2.1.337 | 10.8 s | 3.5 s |
+| Codex CLI 0.174.0 | 14.0 s | 5.8 s |
+
+One successful request per cell. These are CLI wall-clock times, including startup
+and inference, not delivery latency. The paste arm was supplied with the synthetic
+text as an input fixture; it does not time the human work of finding or copying it.
+The useful observation is that the operator did not have to supply the message text,
+not that the end-to-end workflow was faster. The primary's receipt was not confirmed
+in this host comparison. The deterministic cycle above covers that separately.
+
+Use a fresh scratch directory and only a per-run MCP config pointing at
+`serve --profile` for the disposable profile; do not install it in a personal config.
+For Claude Code, `--safe-mode` also disables the test MCP, so use restricted mode
+with no user/project/local settings and an explicit `--strict-mcp-config`. For
+Codex use `exec --ignore-user-config --ephemeral` and explicit per-run server
+overrides; the successful run used the default model selection rather than the
+user config. Neither CLI requires transferring login material to the connector.
+Confirm the actual read/tool result, not just discovery, a correct answer or exit
+code. Use only synthetic text and report outcomes, not host transcripts.
+
+The linked device was revoked, its store and Keychain item were removed, and all
+three test accounts were deleted. No real chats, send tools or production access.
+
 ## Local verification without an endpoint
 
 ```sh
