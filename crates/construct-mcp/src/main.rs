@@ -8,7 +8,6 @@
 //! `read_messages`; no write tool, no notifications, no model invocation. Stdout is
 //! strictly MCP JSON-RPC; stderr is diagnostics. The operator may stop it at any time.
 use std::io::{IsTerminal, stderr, stdin};
-use std::result::Result as StdResult;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -27,7 +26,6 @@ use rust_mcp_sdk::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
