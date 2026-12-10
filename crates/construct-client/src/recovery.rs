@@ -21,7 +21,8 @@ use crate::local_store::LocalStore;
 
 /// The phrase made here, until its copy is confirmed.
 const PENDING_PHRASE: &str = "recovery.pending_phrase";
-/// This account's address: the recovery public key, derived from a phrase on this device.
+/// This account's address: the Ed25519 half of the recovery public key, derived from a phrase on
+/// this device.
 const OWN_ADDRESS: &str = "recovery.address";
 const ADDRESS_LEN: usize = 32;
 const WORDS: u8 = 12;
@@ -137,18 +138,21 @@ pub(crate) async fn ensure_key(
         }
     };
 
-    let Ok(keypair) = keypair(&phrase) else {
+    let Ok(address) = address(&phrase) else {
         tracing::error!("stored recovery phrase does not derive a key: dropped");
         let _ = store.secure_delete(PENDING_PHRASE);
         return RecoveryState::Unknown;
     };
     let timestamp = now_secs();
-    let message = format!("CONSTRUCT_RECOVERY_SETUP:{user_id}:{timestamp}");
-    let Ok(signature) = recovery::sign_recovery_challenge(&keypair.private_key, &message) else {
-        return RecoveryState::Unknown;
+    let signed = match recovery::sign_recovery_setup(&phrase, user_id, timestamp) {
+        Ok(signed) => signed,
+        Err(e) => {
+            tracing::error!(error = %e, "recovery setup not signed");
+            return RecoveryState::Unknown;
+        }
     };
     match server
-        .set_key(&keypair.public_key, &signature, timestamp)
+        .set_key(&signed.public_key, &signed.signature, timestamp)
         .await
     {
         Ok(()) => {}
@@ -160,7 +164,7 @@ pub(crate) async fn ensure_key(
         }
         Err(false) => return RecoveryState::Unknown,
     }
-    if let Err(e) = store.secure_save(OWN_ADDRESS, &keypair.public_key) {
+    if let Err(e) = store.secure_save(OWN_ADDRESS, &address) {
         tracing::error!(error = %e, "own address not stored");
         return RecoveryState::Unknown;
     }
@@ -204,13 +208,13 @@ pub(crate) async fn enter_phrase(
     if !recovery::validate_mnemonic(&phrase) {
         return Err("That is not a recovery phrase: check the words".into());
     }
-    let keypair = keypair(&phrase)?;
+    let address = address(&phrase)?;
     let (_, fingerprint) = server.status().await?;
-    if verdict(&keypair.public_key, fingerprint.as_deref()) != Verdict::Confirmed {
+    if verdict(&address, fingerprint.as_deref()) != Verdict::Confirmed {
         return Err("That phrase belongs to another account".into());
     }
     store
-        .secure_save(OWN_ADDRESS, &keypair.public_key)
+        .secure_save(OWN_ADDRESS, &address)
         .map_err(|e| format!("{e:#}"))?;
     Ok(state_with(pending_phrase(store).is_some()))
 }
@@ -231,9 +235,11 @@ fn state_with(pending: bool) -> RecoveryState {
     }
 }
 
-fn keypair(phrase: &str) -> Result<recovery::RecoveryKeypair, String> {
-    let seed = Zeroizing::new(recovery::mnemonic_to_seed(phrase).map_err(|e| e.to_string())?);
-    recovery::derive_recovery_keypair(seed.as_slice()).map_err(|e| e.to_string())
+/// The address a phrase names.
+fn address(phrase: &str) -> Result<Vec<u8>, String> {
+    let mut key = recovery::recovery_public_key(phrase).map_err(|e| e.to_string())?;
+    key.truncate(ADDRESS_LEN);
+    Ok(key)
 }
 
 fn normalize(phrase: &str) -> String {
@@ -285,7 +291,8 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// A server that remembers the one key it accepted.
+    /// A server that remembers the one key it accepted: as production, it takes only the hybrid
+    /// setup, checks both halves of the signature, and keeps the Ed25519 half as the address.
     #[derive(Default)]
     struct Server {
         key: RefCell<Option<Vec<u8>>>,
@@ -314,10 +321,16 @@ mod tests {
             Ok((self.key.borrow().is_some(), self.fingerprint()))
         }
 
-        async fn set_key(&self, public_key: &[u8], _: &[u8], _: i64) -> Result<(), bool> {
-            if self.down {
+        async fn set_key(
+            &self,
+            public_key: &[u8],
+            signature: &[u8],
+            timestamp: i64,
+        ) -> Result<(), bool> {
+            if self.down || !setup_verifies("u", public_key, signature, timestamp) {
                 return Err(false);
             }
+            let public_key = &public_key[..ADDRESS_LEN];
             *self.uploads.borrow_mut() += 1;
             let mut key = self.key.borrow_mut();
             match key.as_ref() {
@@ -328,6 +341,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `setup = label ‖ lp(account_id) ‖ BE64(timestamp) ‖ public_key(1984)`, spelled out here so
+    /// that signing and checking do not share a mistake.
+    fn setup_verifies(account: &str, public_key: &[u8], signature: &[u8], timestamp: i64) -> bool {
+        use construct_core::crypto::{provider::CryptoProvider, suites::hybrid};
+        if public_key.len() != 1984 {
+            return false;
+        }
+        let mut message = b"konstruct/v1/recovery-setup".to_vec();
+        message.extend_from_slice(&(account.len() as u16).to_be_bytes());
+        message.extend_from_slice(account.as_bytes());
+        message.extend_from_slice(&timestamp.to_be_bytes());
+        message.extend_from_slice(public_key);
+        hybrid::HybridSuiteProvider::verify(&public_key.to_vec(), &message, signature).is_ok()
     }
 
     fn store() -> LocalStore {
@@ -350,7 +378,7 @@ mod tests {
         );
         let phrase = pending_phrase(&store).expect("phrase kept for the copy");
         assert_eq!(phrase.split_whitespace().count(), 12);
-        let derived = keypair(&phrase).unwrap().public_key.to_vec();
+        let derived = address(&phrase).unwrap();
         assert_eq!(server.key.borrow().as_deref(), Some(derived.as_slice()));
         assert_eq!(own_address(&store), Some(derived));
         // The next start changes nothing and uploads nothing.
@@ -389,7 +417,7 @@ mod tests {
         );
         assert_eq!(
             up.key.borrow().as_deref(),
-            Some(keypair(&before).unwrap().public_key.as_slice())
+            Some(address(&before).unwrap().as_slice())
         );
     }
 
@@ -397,7 +425,7 @@ mod tests {
     fn an_account_with_a_key_made_elsewhere_asks_for_the_phrase() {
         let (store, server) = (store(), Server::default());
         let phrase = recovery::generate_mnemonic(12).unwrap();
-        *server.key.borrow_mut() = Some(keypair(&phrase).unwrap().public_key.to_vec());
+        *server.key.borrow_mut() = Some(address(&phrase).unwrap());
 
         assert_eq!(
             run(ensure_key(&store, &server, "u")),
