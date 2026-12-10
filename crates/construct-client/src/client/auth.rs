@@ -88,8 +88,11 @@ impl Client {
     /// Lock the data directory, once per process. Another shell holding it is a failure.
     pub(super) fn data_dir(&mut self) -> Result<&crate::local_data::DataDir, String> {
         if self.data.is_none() {
-            self.data =
-                Some(crate::local_data::DataDir::open_default().map_err(|e| format!("{e:#}"))?);
+            let opened = match &self.own_dir {
+                Some(dir) => crate::local_data::DataDir::open(dir),
+                None => crate::local_data::DataDir::open_default(),
+            };
+            self.data = Some(opened.map_err(|e| format!("{e:#}"))?);
         }
         Ok(self.data.as_ref().expect("set above"))
     }
@@ -136,6 +139,10 @@ impl Client {
                 }
             }
             Some(KeyKeeping::Passphrase) => self.fail("this store needs its passphrase".into()),
+            None if self.own_dir.is_some() => self.emit(ClientEvent::AuthFailed {
+                reason: NO_SESSION.into(),
+                no_session: true,
+            }),
             None => match config::load_session() {
                 Ok(Some(session)) => {
                     let key_file = self.no_encrypt;
@@ -167,6 +174,7 @@ impl Client {
                 .open_store_with_passphrase(passphrase)
                 .map_err(|e| format!("{e:#}"))
                 .and_then(|store| self.adopt_store(store)),
+            None if self.own_dir.is_some() => Err(NO_SESSION.into()),
             None => match config::open_session_key(passphrase)
                 .and_then(|sk| sk.map(|sk| config::load_session_encrypted(&sk)).transpose())
             {
@@ -220,10 +228,18 @@ impl Client {
         if let Ok(data) = self.data_dir() {
             data.remove_legacy_database();
         }
+        self.clear_legacy_session();
+        tracing::info!("session moved into the local store");
+    }
+
+    /// The session files from before the store, of the shared directory only.
+    fn clear_legacy_session(&self) {
+        if self.own_dir.is_some() {
+            return;
+        }
         if let Err(e) = config::clear_session() {
             tracing::warn!(error = %e, "old session file not removed");
         }
-        tracing::info!("session moved into the local store");
     }
 
     /// Write the session into the store.
@@ -668,9 +684,7 @@ impl Client {
         if let Err(e) = wiped {
             self.emit(ClientEvent::Notice(format!("Logout error: {e}")));
         }
-        if let Err(e) = config::clear_session() {
-            tracing::warn!(error = %e, "old session file not removed");
-        }
+        self.clear_legacy_session();
         self.grpc.set_token(None);
         self.grpc.set_device_id(None);
         let grpc = self.grpc.clone();

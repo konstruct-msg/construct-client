@@ -472,6 +472,22 @@ pub fn spawn(cfg: ClientConfig, events: mpsc::UnboundedSender<ClientEvent>) -> C
     ClientHandle { inbox: inbox_tx }
 }
 
+/// [`spawn`] with everything the client keeps in `dir`, not in the directory the terminal and the
+/// desktop window share: another account on the same machine. The session files from before the
+/// store belong to that shared directory, so such a client neither reads nor removes them, and it
+/// does not wait on the local network for another device's history.
+pub fn spawn_in(
+    cfg: ClientConfig,
+    dir: std::path::PathBuf,
+    events: mpsc::UnboundedSender<ClientEvent>,
+) -> ClientHandle {
+    let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
+    let mut client = Client::new(cfg, events, inbox_tx.clone());
+    client.own_dir = Some(dir);
+    tokio::spawn(client.run(inbox_rx));
+    ClientHandle { inbox: inbox_tx }
+}
+
 /// [`spawn`], and the client's own channel: the stand changes the token it holds.
 #[cfg(test)]
 fn spawn_for_stand(
@@ -520,6 +536,8 @@ pub(crate) struct Client {
     inbox: mpsc::UnboundedSender<Inbox>,
     /// The data directory, locked while this client runs.
     data: Option<crate::local_data::DataDir>,
+    /// Where that directory is, when it is not the shared one ([`spawn_in`]).
+    own_dir: Option<std::path::PathBuf>,
     /// The account's store: its session, keys, sessions with peers, messages. Shared with the
     /// orchestrator task.
     store: Option<crate::local_store::LocalStore>,
@@ -596,6 +614,7 @@ impl Client {
             events,
             inbox,
             data: None,
+            own_dir: None,
             store: None,
             unlocked_by_passphrase: false,
             current_session: None,
