@@ -240,7 +240,8 @@ fn claude_hooks(binary: &str) -> Result<String> {
         // Seconds. The default, ten minutes, is how long it would listen.
         "timeout": 604_800,
     }]}]);
-    let hooks = serde_json::json!({ "SessionStart": hook, "Stop": hook });
+    // Not at SessionStart too: there it makes `claude -p` fail (Claude Code 2.1.341).
+    let hooks = serde_json::json!({ "Stop": hook });
     Ok(serde_json::to_string_pretty(&hooks)?)
 }
 
@@ -360,10 +361,9 @@ mod tests {
         assert!(extension.contains(r#"const BINARY = "/a \"b\"/konstruct-agent";"#));
         let hooks: serde_json::Value =
             serde_json::from_str(&claude_hooks("/bin/konstruct-agent").unwrap()).unwrap();
-        for event in ["SessionStart", "Stop"] {
-            let hook = &hooks[event][0]["hooks"][0];
-            assert_eq!(hook["command"], "/bin/konstruct-agent");
-            assert_eq!(hook["asyncRewake"], true);
-        }
+        assert_eq!(hooks.as_object().unwrap().len(), 1, "{hooks}");
+        let hook = &hooks["Stop"][0]["hooks"][0];
+        assert_eq!(hook["command"], "/bin/konstruct-agent");
+        assert_eq!(hook["asyncRewake"], true);
     }
 }
