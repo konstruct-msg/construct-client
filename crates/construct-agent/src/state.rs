@@ -116,6 +116,11 @@ impl State {
         !self.unread.is_empty()
     }
 
+    /// The newest message the assistant has not been given.
+    pub fn newest_unread(&self) -> Option<&str> {
+        self.unread.back().map(|t| t.id.as_str())
+    }
+
     pub fn take_unread(&mut self) -> Vec<Text> {
         let texts: Vec<_> = self.unread.drain(..).collect();
         self.given.extend(texts.iter().map(|t| t.id.clone()));

@@ -105,6 +105,12 @@ impl Room {
         std::fs::rename(&part, path).context("the message could not be left")
     }
 
+    /// The newest message not taken yet.
+    pub fn unread(&self) -> Result<Option<String>> {
+        let new = files(&self.dir.join(&self.me).join("new"))?;
+        Ok(new.into_iter().next_back().map(|(name, _)| name))
+    }
+
     /// What has come, oldest first, each handed over once.
     pub fn take(&self) -> Result<Vec<Letter>> {
         let mine = self.dir.join(&self.me);
@@ -257,8 +263,11 @@ mod tests {
         let ios = Room::enter(&base, "mobile", "ios").unwrap();
         let android = Room::enter(&base, "mobile", "android").unwrap();
         assert_eq!(ios.send(None, "one").unwrap(), ("android".into(), true));
+        let first = android.unread().unwrap().expect("it came");
         ios.send(None, "two").unwrap();
+        assert!(android.unread().unwrap().expect("another") > first);
         assert_eq!(texts(android.take().unwrap()), ["one", "two"]);
+        assert_eq!(android.unread().unwrap(), None);
         assert!(android.take().unwrap().is_empty());
         assert!(ios.take().unwrap().is_empty(), "not its own");
         assert_eq!(texts(ios.history(10).unwrap()), ["one", "two"]);
