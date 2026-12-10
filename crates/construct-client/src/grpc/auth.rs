@@ -232,8 +232,8 @@ pub async fn get_recovery_status(client: &GrpcClient) -> Result<RecoveryStatus, 
     })
 }
 
-/// `AuthService.SetRecoveryKey` — authenticated: the account's recovery public key, with a
-/// signature by it over `CONSTRUCT_RECOVERY_SETUP:{user_id}:{timestamp}`. The same key twice is
+/// `AuthService.SetRecoveryKey` — authenticated: the account's hybrid recovery public key, with
+/// its signature over the core's recovery setup message. The same key twice is
 /// accepted; another key than the one set is refused with gRPC 6 (ALREADY_EXISTS).
 pub async fn set_recovery_key(
     client: &GrpcClient,
