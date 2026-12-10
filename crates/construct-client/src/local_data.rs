@@ -94,20 +94,6 @@ impl DataDir {
         })
     }
 
-    /// Stand profiles never replace a session or use the development key-file path.
-    /// Refuse leftovers too: an interrupted pairing needs operator attention, not a reset.
-    pub(crate) fn create_linked_store(&self) -> Result<Store> {
-        for entry in self.dir.read_dir()? {
-            let name = entry?.file_name();
-            anyhow::ensure!(
-                name == LOCK_FILE || name == "config.json",
-                "pairing requires a fresh profile"
-            );
-        }
-        self.create_store(false)?
-            .context("this profile requires a working OS key store")
-    }
-
     fn store_path(&self) -> PathBuf {
         self.dir.join(STORE_FILE)
     }

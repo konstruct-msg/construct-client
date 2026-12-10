@@ -19,9 +19,6 @@ pub use crate::content::{Attachment, MediaInfo, Quote};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-mod incoming_text;
-pub use incoming_text::IncomingText;
-
 // ── What the screens read ─────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
