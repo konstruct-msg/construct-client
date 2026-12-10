@@ -92,9 +92,6 @@ construct-store = { path = "../../../construct-core/store", features = ["vendore
 prost-build = "0.13"
 
 [dev-dependencies]
-tempfile = "3"
-# Fault injection against a disposable store opened by construct-store.
-rusqlite = "0.32"
 # Opens a sealed intake tag as the server does (`privacy_pass::open_sealed_token_bytes`).
 chacha20poly1305 = "0.10"
 rcgen = "0.13"
