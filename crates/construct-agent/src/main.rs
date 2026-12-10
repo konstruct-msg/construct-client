@@ -7,6 +7,7 @@ mod profile;
 mod room;
 mod state;
 mod talk;
+mod wake;
 
 use std::path::PathBuf;
 
@@ -29,6 +30,10 @@ With another person:
   konstruct-agent mcp                                what Claude Code or Codex runs
   konstruct-agent delete                             delete this agent's account
 
+So that a message wakes an assistant that is open and idle:
+  konstruct-agent setup claude|codex|pi
+  konstruct-agent wake                               what Claude Code or Pi runs for it
+
 Options:
   --dir <path>   keep the data somewhere else
   --key-file     no system key store: keep the key in a file beside the data";
@@ -36,7 +41,8 @@ Options:
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     command: Option<String>,
-    link: Option<String>,
+    /// What `join` and `setup` are given.
+    what: Option<String>,
     name: Option<String>,
     room: Option<String>,
     dir: Option<PathBuf>,
@@ -54,8 +60,10 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args> {
             "--key-file" => parsed.key_file = true,
             _ if arg.starts_with("--") => bail!("unknown option {arg}\n\n{USAGE}"),
             _ if parsed.command.is_none() => parsed.command = Some(arg),
-            _ if parsed.link.is_none() && parsed.command.as_deref() == Some("join") => {
-                parsed.link = Some(arg);
+            _ if parsed.what.is_none()
+                && matches!(parsed.command.as_deref(), Some("join" | "setup")) =>
+            {
+                parsed.what = Some(arg);
             }
             _ => bail!("what is {arg}?\n\n{USAGE}"),
         }
@@ -82,7 +90,11 @@ async fn main() -> Result<()> {
             None => project_name()?,
         };
         let room = args.room.as_deref().unwrap_or("home");
-        return talk::serve(Place::Here(Room::enter(&profile.dir, room, &name)?)).await;
+        return talk::serve(
+            Place::Here(Room::enter(&profile.dir, room, &name)?),
+            &profile.dir,
+        )
+        .await;
     }
     let name = async |given: Option<String>| match given {
         Some(name) => Ok(name),
@@ -91,10 +103,21 @@ async fn main() -> Result<()> {
     match args.command.as_deref() {
         Some("invite") => connect::invite(&profile, &name(args.name).await?, args.key_file).await,
         Some("join") => {
-            let link = args.link.context("join needs the link they sent")?;
+            let link = args.what.context("join needs the link they sent")?;
             connect::join(&profile, &name(args.name).await?, &link, args.key_file).await
         }
-        Some("mcp") => talk::serve(Place::Away(Away::new(profile))).await,
+        Some("mcp") => {
+            let dir = profile.dir.clone();
+            talk::serve(Place::Away(Away::new(profile)), &dir).await
+        }
+        Some("wake") => {
+            if let Some(notice) = wake::wait(&profile.dir).await? {
+                eprintln!("{notice}");
+                std::process::exit(wake::WOKEN);
+            }
+            Ok(())
+        }
+        Some("setup") => wake::setup(args.what.as_deref().unwrap_or_default()),
         Some("delete") => connect::delete(&profile).await,
         _ => {
             eprintln!("{USAGE}");
@@ -122,7 +145,7 @@ mod tests {
     fn options_come_in_any_order() {
         let expected = Args {
             command: Some("join".into()),
-            link: Some("konstruct://x".into()),
+            what: Some("konstruct://x".into()),
             name: Some("Boris".into()),
             ..Default::default()
         };
