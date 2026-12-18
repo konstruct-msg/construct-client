@@ -20,8 +20,8 @@
 
 use construct_core::intake::{IntakeKeyState, intake_epoch, intake_tag};
 
-use construct_core::rule_state::intake as rule;
-pub use construct_core::rule_state::intake::Published;
+use construct_core::rule_state::sending::intake as rule;
+pub use construct_core::rule_state::sending::intake::Published;
 
 /// How often a running process asks whether to publish; the RPC goes once an epoch, key and
 /// account (the core's `RECHECK_MS`).

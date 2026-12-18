@@ -3,8 +3,8 @@
 //! Kept as a dedicated type so this module can move to its own crate without
 //! dragging `anyhow` into the public surface.
 
-use construct_core::rule_state::device_refusal;
-use construct_core::rule_state::send_failure::SendError;
+use construct_core::rule_state::account::device_refusal;
+use construct_core::rule_state::network::grpc::CallError as SendError;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -74,7 +74,7 @@ impl GrpcError {
     pub fn device_refusal(&self) -> device_refusal::Refusal {
         match self {
             Self::Unauthenticated { refusal, .. } => {
-                device_refusal::refusal(device_refusal::UNAUTHENTICATED, refusal.as_deref())
+                device_refusal::refusal(16, refusal.as_deref())
             }
             Self::Status { code, .. } => device_refusal::refusal(*code, None),
             _ => device_refusal::Refusal::Unspecified,
@@ -101,7 +101,7 @@ impl GrpcError {
         match self {
             Self::Transport(_) | Self::Tls(_) => SendError::NoAnswer,
             Self::Status { code, .. } => SendError::Status(*code),
-            Self::Unauthenticated { .. } => SendError::Status(device_refusal::UNAUTHENTICATED),
+            Self::Unauthenticated { .. } => SendError::Status(16),
             Self::PermissionDenied(_) => SendError::Status(7),
         }
     }

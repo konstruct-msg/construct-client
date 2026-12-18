@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use construct_core::rule_state::transport_route::{Lane, RpcFailure, StreamFailure};
+use construct_core::rule_state::network::transport_route::{Lane, RpcFailure, StreamFailure};
 use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 

@@ -1,6 +1,6 @@
 # AGENTS.md — construct-client
 
-The Konstruct client layer (`crates/construct-client`: account, keys, the core, stream, storage) and the screens (`crates/construct-screens`: `App`, screens, theme). Two shells use them: `construct-tui` (terminal) and `construct-desktop` (Linux and Windows window). The crate moved here from `construct-tui` on 2026-10-23 with its history.
+The Konstruct client layer (`crates/construct-client`: account, keys, the core, stream, storage). Two shells use it: `construct-tui` (terminal) and `construct-desktop` (Linux and Windows window). The Ratatui screens live in `construct-tui` and the desktop interface lives in `construct-desktop`.
 
 If a rule here and your plan disagree, the rule wins until a `decisions/` note says otherwise.
 
@@ -55,7 +55,6 @@ A change on the delivery or crypto path answers three questions in its commit me
 ## Invariants of this repo
 
 - **`construct-client` has no front end.** No ratatui, crossterm or windowing toolkit; `tests::the_client_crate_depends_on_no_front_end` reads its `Cargo.toml`.
-- **`construct-screens` has no terminal or window.** A shell supplies keys and a `Frame`; key types come from `ratatui::crossterm` so both shells name the same ones.
 - **No protocol here.** What the core decides is asked of it; look in `construct-core/src/construct_core.udl` and the crate API before writing one.
 - **Everything handed to the core is a device id; everything shown or addressed on the server is an account id.** `peers.rs` is the one map between them.
 - **Every send to another account is sealed.** There is no unsealed send path.

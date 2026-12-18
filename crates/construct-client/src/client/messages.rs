@@ -242,7 +242,7 @@ fn now_ms() -> i64 {
 /// What a tap on `emoji` on `message` sends, `me` reacting at `now_ms`: the core's `reactions` rule
 /// over the reaction `me` holds there.
 fn reaction_tap(message: &StoredMessage, me: &str, emoji: &str, now_ms: i64) -> Option<Content> {
-    use construct_core::rule_state::reactions;
+    use construct_core::rule_state::chat::reactions;
     let ours = message
         .reactions
         .iter()

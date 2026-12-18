@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use construct_core::rule_state::block_sync::{self, Disposition};
+use construct_core::rule_state::contacts::block_sync::{self, Disposition};
 use tokio::sync::{Notify, mpsc};
 
-pub use construct_core::rule_state::block_sync::{Intent, Wishes};
+pub use construct_core::rule_state::contacts::block_sync::{Intent, Wishes};
 
 use crate::client::ClientEvent;
 use crate::grpc::{GrpcClient, GrpcError};

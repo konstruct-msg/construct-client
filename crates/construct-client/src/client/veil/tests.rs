@@ -159,7 +159,7 @@ fn active(relay: &str) -> State {
 /// went on.
 #[test]
 fn the_router_tells_the_rule_what_it_heard() {
-    use construct_core::rule_state::transport_route::{Lane, RpcFailure};
+    use construct_core::rule_state::network::transport_route::{Lane, RpcFailure};
     let heard = |inputs: &[Input]| {
         let mut r = router(Mode::On, active("a:443"), Fronts::Armed(front("a:443")));
         for input in inputs {

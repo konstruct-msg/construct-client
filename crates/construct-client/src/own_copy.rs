@@ -71,7 +71,7 @@ pub enum Copy {
 
 /// Read a decrypted copy.
 pub fn read(plaintext: &[u8]) -> Copy {
-    let Some(frame) = construct_core::knst::Frame::parse(plaintext) else {
+    let Ok(frame) = construct_core::knst::Frame::parse(plaintext) else {
         return Copy::Unsupported("not a KNST frame");
     };
     if frame.content_type == crate::knst::CONTENT_READ_SYNC {
@@ -79,8 +79,8 @@ pub fn read(plaintext: &[u8]) -> Copy {
     }
     // Opened by a session with one of our devices: a card here is our own account's key.
     if frame.content_type == crate::knst::CONTENT_CONTACT_CARD {
-        let length = (frame.plaintext_length as usize).min(frame.payload.len());
-        return crate::intake::card_key(&frame.payload[..length]).map_or(
+        let length = (frame.plaintext_length as usize).min(frame.body.len());
+        return crate::intake::card_key(&frame.body[..length]).map_or(
             Copy::Unsupported("a contact card without a key"),
             Copy::IntakeKey,
         );
@@ -91,8 +91,8 @@ pub fn read(plaintext: &[u8]) -> Copy {
     if frame.total_chunks > 1 {
         return Copy::Unsupported("split into chunks");
     }
-    let length = (frame.plaintext_length as usize).min(frame.payload.len());
-    let body = &frame.payload[..length];
+    let length = (frame.plaintext_length as usize).min(frame.body.len());
+    let body = &frame.body[..length];
     if body.len() < HEADER_LEN || &body[..4] != MAGIC {
         return Copy::Unsupported("no routing header");
     }
@@ -135,7 +135,7 @@ mod tests {
         let plaintext = text_copy(PARTNER, ID, "sent from the phone").unwrap();
         let frame = construct_core::knst::Frame::parse(&plaintext).unwrap();
         assert_eq!(frame.content_type, 23);
-        assert_eq!(&frame.payload[..4], b"SSR1");
+        assert_eq!(&frame.body[..4], b"SSR1");
         assert!(matches!(
             read(&plaintext),
             Copy::Content {

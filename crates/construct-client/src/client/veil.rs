@@ -33,7 +33,7 @@ use crate::grpc::route::{self, Route};
 use crate::local_store::LocalStore;
 use crate::veil::trust::{self, Disputes, Front};
 use crate::veil::tunnel::Tunnel;
-use construct_core::rule_state::transport_route::{
+use construct_core::rule_state::network::transport_route::{
     Config, Effect, Event, Mode, State, Via, initial, reduce,
 };
 use construct_veil::veil::{DialObserver, DialOutcome};
