@@ -6,4 +6,4 @@
 //! first and moved there as it was; iOS and Android, which had kept only the dates and showed a
 //! closed notice again on every connection, call the same code (todo 290).
 
-pub use construct_core::rule_state::mailbox_gap::*;
+pub use construct_core::rule_state::receiving::mailbox_gap::*;

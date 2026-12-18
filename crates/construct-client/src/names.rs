@@ -5,4 +5,4 @@
 //! were written here, on iOS and on Android, and had drifted in whitespace and an empty alias.
 //! `resolved` keeps its name for the callers here; the core calls it `shown`.
 
-pub use construct_core::rule_state::names::{generated, is_generated, shown as resolved};
+pub use construct_core::rule_state::contacts::names::{generated, is_generated, shown as resolved};

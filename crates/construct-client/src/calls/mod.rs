@@ -11,8 +11,8 @@ use crate::proto::signaling::v1::{
     CallAnswer, CallBusy, CallHangup, CallOffer, CallRinging, HangupReason, IceCandidate,
     WebRtcSignal, web_rtc_signal,
 };
-use construct_core::rule_state::call_machine as machine;
-use construct_core::rule_state::calls as rule;
+use construct_core::rule_state::calls::decisions as rule;
+use construct_core::rule_state::calls::machine;
 
 /// The call kind, re-exported so front ends can read it without naming the proto module.
 pub use crate::proto::signaling::v1::CallType;

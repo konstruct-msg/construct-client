@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 
 pub use construct_core::crypto::privacy_pass::wallet::{Answer, Batch, Wallet};
-pub use construct_core::rule_state::privacy_pass as rule;
+pub use construct_core::rule_state::sending::privacy_pass as rule;
 
 /// The wallet in the account's store.
 pub const WALLET_KEY: &str = "stealth_token_wallet";

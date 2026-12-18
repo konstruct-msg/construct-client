@@ -66,11 +66,9 @@ impl Client {
         self.emit(ClientEvent::Notice(notice));
     }
 
-    /// Mint an invite for our QR code. The signing key stays here: the front end gets the
-    /// payload, never the key (until 2026-10-02 the settings screen held it to mint invites).
+    /// Ask the orchestrator to mint an invite for our QR code with its device key.
     pub(super) fn mint_invite(&self) {
-        let Some(signing_key_hex) = self.current_session.as_ref().map(|s| &s.signing_key_hex)
-        else {
+        let Some(orchestrator) = self.orch_handle.clone() else {
             return self.emit(ClientEvent::InviteMinted(Err("Not signed in".into())));
         };
         let Some(address) = self.store.as_ref().and_then(crate::recovery::own_address) else {
@@ -81,27 +79,29 @@ impl Client {
                     .into(),
             )));
         };
-        let ttl = construct_core::invite::QR_TTL_SECONDS;
-        let result = mint_invite(
-            &self.user_id,
-            &self.device_id,
-            &self.server_url,
-            signing_key_hex,
-            ttl,
-            &address,
-        )
-        .and_then(|invite| {
-            // Kept, so it can be revoked while unused; one invite is the QR and the link both.
-            let journal = self
-                .store
-                .as_ref()
-                .map(|store| store.record_issued_invite(&invite.jti, "qr", invite.ts * 1000, ttl));
-            if let Some(Err(e)) = journal {
-                tracing::warn!("invite not kept for revoking: {e}");
-            }
-            invite.link().map_err(|e| e.to_string())
+        let user_id = self.user_id.clone();
+        let server = self.server_url.clone();
+        let store = self.store.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let result = orchestrator
+                .mint_invite(user_id, server, address)
+                .await
+                .and_then(|invite| {
+                    if let Some(store) = store
+                        && let Err(error) = store.record_issued_invite(
+                            &invite.jti,
+                            "qr",
+                            invite.ts * 1000,
+                            invite.ttl,
+                        )
+                    {
+                        tracing::warn!("invite not kept for revoking: {error}");
+                    }
+                    invite.link().map_err(|error| error.to_string())
+                });
+            let _ = events.send(ClientEvent::InviteMinted(result));
         });
-        self.emit(ClientEvent::InviteMinted(result));
     }
 
     // ── Recovery key (crate::recovery) ─────────────────────────────────────────
@@ -154,35 +154,6 @@ impl Client {
             }
         });
     }
-}
-
-/// An invite from this device: drafted by the core (`invite::draft`: a fresh jti, the normalised
-/// server, every field checked), signed with the device key over the core's canonical string, and
-/// handed out only once the core checks that signature (`Invite::signed`).
-fn mint_invite(
-    user_id: &str,
-    device_id: &str,
-    server: &str,
-    signing_key_hex: &str,
-    ttl: u32,
-    address: &[u8],
-) -> Result<construct_core::invite::Invite, String> {
-    use ed25519_dalek::Signer as _;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let draft = construct_core::invite::draft(user_id, device_id, server, None, ttl, address, now)
-        .map_err(|e| e.to_string())?;
-    let canonical = draft.canonical().map_err(|e| e.to_string())?;
-    let key: [u8; 32] = hex::decode(signing_key_hex)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or("signing key is not 32 bytes of hex")?;
-    let key = ed25519_dalek::SigningKey::from_bytes(&key);
-    let signature = key.sign(canonical.as_bytes()).to_bytes();
-    draft
-        .signed(&signature, key.verifying_key().as_bytes())
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

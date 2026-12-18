@@ -2,7 +2,7 @@
 //! session re-saved with the new tokens. When to renew, and whether a refusal starts a sign-in, is
 //! the core's `access_renewal` rule, the same on iOS and Android; this module does what it says.
 
-use construct_core::rule_state::access_renewal::{self, Ask, SignInOutcome};
+use construct_core::rule_state::account::access_renewal::{self, Ask, SignInOutcome};
 use tokio::sync::oneshot;
 
 use super::{AuthMsg, Client, Inbox, auth::AuthSuccess};

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use construct_core::rule_state::veil_fronts::{HeldPin, PinVerdict, judge_pin};
+use construct_core::rule_state::network::veil_fronts::{HeldPin, PinVerdict, judge_pin};
 use construct_veil::veil::DialOutcome;
 use construct_veil_protocol::{Capability, CapabilityV2};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};

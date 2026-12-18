@@ -19,7 +19,7 @@ use crate::proto::services::v1::{
     Heartbeat, MessageStreamRequest, MessageStreamResponse, SubscribeRequest,
     message_stream_request, message_stream_response,
 };
-use construct_core::rule_state::stream_cursor;
+use construct_core::rule_state::receiving::stream_cursor;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 
@@ -215,7 +215,7 @@ async fn run_worker(
             }
             Err(e) => {
                 warn!("MessageStream open failed: {e}");
-                use construct_core::rule_state::transport_route::StreamFailure;
+                use construct_core::rule_state::network::transport_route::StreamFailure;
                 if crate::grpc::route::stream_failure_counts(&e) {
                     let failure = if e.to_string().contains("timed out") {
                         StreamFailure::OpenTimeout
@@ -300,7 +300,7 @@ async fn run_worker(
         crate::grpc::route::report(
             crate::grpc::route::Report::StreamFailed {
                 failure:
-                    construct_core::rule_state::transport_route::StreamFailure::MidSessionUnknown,
+                    construct_core::rule_state::network::transport_route::StreamFailure::MidSessionUnknown,
             },
             disruptions,
         );

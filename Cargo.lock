@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "construct-core"
-version = "0.96.0"
+version = "0.107.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "construct-rules"
-version = "0.18.0"
+version = "0.21.0"
 dependencies = [
  "serde",
  "sha2",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "construct-store"
-version = "0.24.0"
+version = "0.27.0"
 dependencies = [
  "aes-gcm",
  "construct-rules",

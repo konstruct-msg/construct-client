@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 
-use construct_core::rule_state::device_join::{End, Join, Step};
+use construct_core::rule_state::account::device_join::{End, Join, Step};
 use construct_core::{
     crypto::{
         SuiteID,

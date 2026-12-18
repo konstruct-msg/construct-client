@@ -94,6 +94,26 @@ impl OrchestratorHandle {
         let _ = self.tx.send(event);
     }
 
+    pub(crate) async fn mint_invite(
+        &self,
+        user_id: String,
+        server: String,
+        address: Vec<u8>,
+    ) -> Result<construct_core::invite::Invite, String> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(OrchestratorCommand::MintInvite {
+                user_id,
+                server,
+                address,
+                reply,
+            })
+            .map_err(|_| "Client is unavailable".to_string())?;
+        result
+            .await
+            .map_err(|_| "Client is unavailable".to_string())?
+    }
+
     /// Drop session state for an account that the user removed locally.
     pub fn forget_contact(&self, contact_id: String) {
         let _ = self
@@ -337,6 +357,12 @@ impl std::fmt::Debug for HistoryJob {
 
 #[derive(Debug)]
 enum OrchestratorCommand {
+    MintInvite {
+        user_id: String,
+        server: String,
+        address: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<Result<construct_core::invite::Invite, String>>,
+    },
     History(HistoryJob),
     ForgetContact {
         contact_id: String,
@@ -1046,6 +1072,25 @@ impl Task {
 
     async fn handle_command(&mut self, command: OrchestratorCommand) {
         match command {
+            OrchestratorCommand::MintInvite {
+                user_id,
+                server,
+                address,
+                reply,
+            } => {
+                let now = now_ms() / 1000;
+                let result = self
+                    .orchestrator
+                    .mint_invite(
+                        &user_id,
+                        &server,
+                        &address,
+                        construct_core::invite::InviteUse::Qr { username: None },
+                        now,
+                    )
+                    .map_err(|error| error.to_string());
+                let _ = reply.send(result);
+            }
             OrchestratorCommand::History(HistoryJob::FileSender {
                 user_id,
                 peer,
@@ -1675,7 +1720,6 @@ impl Task {
                             from: device.clone(),
                             data: body,
                             sender_certificate: None,
-                            content_type: 0,
                             envelope_session: Some(session_id),
                         },
                         account,
@@ -1711,7 +1755,6 @@ impl Task {
                             from: device.clone(),
                             data: wire_payload,
                             sender_certificate: Some(certificate),
-                            content_type: 0,
                             envelope_session: None,
                         },
                         account,
@@ -2584,10 +2627,12 @@ impl Task {
         // A sibling rotated in the same minute: once above it — an address, not a retry budget.
         if let Published::Stale { current } = published {
             // Once, and only above what was minted (the core's rule).
-            let Some(again) =
-                construct_core::rule_state::intake::re_mint_above(key.generation, current, false)
-                    .and_then(|above| self.adopt_minted(above))
-            else {
+            let Some(again) = construct_core::rule_state::sending::intake::re_mint_above(
+                key.generation,
+                current,
+                false,
+            )
+            .and_then(|above| self.adopt_minted(above)) else {
                 return;
             };
             key = again;
@@ -2632,7 +2677,7 @@ impl Task {
             .cloned()
             .collect();
         let seed: [u8; 32] = rand::random();
-        construct_core::rule_state::intake::card_schedule(
+        construct_core::rule_state::sending::intake::card_schedule(
             &contacts,
             removed,
             &blocked,
@@ -3032,7 +3077,7 @@ impl Task {
             Action::MessageDecrypted {
                 contact_id,
                 message_id,
-                plaintext,
+                part,
             } => {
                 let account = self.account_of(&contact_id);
                 // Decrypt-but-suppress (iOS `SECURITY[block_drop]`): the ratchet has already
@@ -3050,30 +3095,27 @@ impl Task {
                 // This attempt decides: one not kept before may be kept now.
                 self.held_entries.remove(&message_id);
                 self.adopt_writer(&account);
-                tracing::info!(
-                    device = %contact_id,
-                    %account,
-                    message_id = %message_id,
-                    plaintext_len = plaintext.len(),
-                    "MessageDecrypted"
-                );
-                let inbound = match crate::knst::decode(&plaintext) {
-                    crate::knst::Inbound::Chunk(chunk) => {
-                        match self.storage.hold_chunk(&account, &chunk, &message_id) {
-                            Ok(Some(whole)) => crate::knst::decode_assembled(chunk.id, &whole),
-                            Ok(None) => crate::knst::Inbound::Silent,
-                            Err(e) => {
-                                tracing::warn!(%message_id, error = %e, "chunk not held");
-                                self.held_entries.insert(message_id.clone());
-                                crate::knst::Inbound::Silent
-                            }
+                tracing::info!(device = %contact_id, %account, message_id = %message_id,
+                    part_index = part.index, part_total = part.total, "MessageDecrypted");
+                let inbound = match self.storage.accept_message_part(&account, &part) {
+                    Ok(construct_store::PartOutcome::Complete(body)) => {
+                        if part.content_type == crate::knst::CONTENT_SENDER_SYNC {
+                            tracing::warn!(%message_id, "own-device copy arrived from a peer");
+                            crate::knst::Inbound::Silent
+                        } else {
+                            crate::knst::decode_assembled(part.e2e_message_id, &body)
                         }
                     }
-                    other => other,
+                    Ok(
+                        construct_store::PartOutcome::Waiting
+                        | construct_store::PartOutcome::Refused,
+                    ) => crate::knst::Inbound::Silent,
+                    Err(e) => {
+                        tracing::warn!(%message_id, error = %e, "message part not held");
+                        self.held_entries.insert(message_id.clone());
+                        crate::knst::Inbound::Silent
+                    }
                 };
-                if let Some(receipt) = self.delivery_receipt(&contact_id, &message_id) {
-                    follow_ups.push(receipt);
-                }
                 if let crate::knst::Inbound::Content {
                     id,
                     content,
@@ -3102,6 +3144,9 @@ impl Task {
                 // Kept, applied or silent: its entry is done — this pass's, or one the core held
                 // behind a session and handed out now. One not kept stays for the server to repeat.
                 if !self.held_entries.contains(&message_id) {
+                    if let Some(receipt) = self.delivery_receipt(&contact_id, &message_id) {
+                        follow_ups.push(receipt);
+                    }
                     self.cursor.resolve(&message_id);
                 }
             }
@@ -3118,31 +3163,83 @@ impl Task {
             Action::ControlFrameDecrypted {
                 contact_id,
                 message_id,
-                content_type,
+                control,
                 body,
             } => {
-                // Applied or refused, it is done; one the core held is handed out here.
                 self.cursor.resolve(&message_id);
-                // As their messages are: a blocked contact's receipts, profile and cards are
-                // not applied. A card would hand them a key of ours the block retired.
                 if self.storage.is_blocked(&self.account_of(&contact_id)) {
                     tracing::info!(
-                        content_type,
+                        ?control,
                         "SECURITY[block_drop]: control frame from a blocked contact suppressed"
                     );
                     return;
                 }
-                if content_type == crate::knst::CONTENT_DELIVERY_RECEIPT {
-                    self.receipt_received(&body);
-                } else if content_type == crate::knst::CONTENT_PROFILE {
-                    let account = self.account_of(&contact_id);
-                    self.profile_received(&account, &body);
-                } else if content_type == crate::knst::CONTENT_CONTACT_CARD {
-                    let account = self.account_of(&contact_id);
-                    self.card_received(&account, &body);
-                } else {
-                    // Heartbeat, card, profile, read markers, retired ping/ready: never shown.
-                    tracing::debug!(content_type, "control frame — not handled by the TUI");
+                use construct_core::knst::ControlType;
+                match control {
+                    ControlType::DeliveryReceipt => self.receipt_received(&body),
+                    ControlType::Profile => {
+                        let account = self.account_of(&contact_id);
+                        self.profile_received(&account, &body);
+                    }
+                    ControlType::ContactCard => {
+                        let account = self.account_of(&contact_id);
+                        self.card_received(&account, &body);
+                    }
+                    _ => tracing::debug!(?control, "control frame not handled"),
+                }
+            }
+
+            Action::UnsupportedMessage {
+                contact_id,
+                message_id,
+                e2e_message_id,
+                content_type,
+            } => {
+                let account = self.account_of(&contact_id);
+                if self.storage.is_blocked(&account) {
+                    self.cursor.resolve(&message_id);
+                    return;
+                }
+                self.held_entries.remove(&message_id);
+                match self.storage.message(&e2e_message_id) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let content = crate::content::Content::Message {
+                            text: "Message from a newer version — update the app".into(),
+                            quote: None,
+                            attachment: None,
+                        };
+                        match place_inbound(
+                            &self.storage,
+                            Sender::Peer(&account),
+                            &e2e_message_id,
+                            content,
+                            &[],
+                            now_ms(),
+                        ) {
+                            Ok(Some(event)) => {
+                                self.adopt_writer(&account);
+                                let _ = self
+                                    .internal_tx
+                                    .send(crate::client::ClientEvent::Bridge(event));
+                            }
+                            Ok(None) => {}
+                            Err(()) => {
+                                self.held_entries.insert(message_id.clone());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%message_id, %error, "unsupported message not kept");
+                        self.held_entries.insert(message_id.clone());
+                    }
+                }
+                tracing::debug!(%message_id, content_type, "unsupported message");
+                if !self.held_entries.contains(&message_id) {
+                    if let Some(receipt) = self.delivery_receipt(&contact_id, &message_id) {
+                        follow_ups.push(receipt);
+                    }
+                    self.cursor.resolve(&message_id);
                 }
             }
 
@@ -3396,8 +3493,10 @@ fn place_inbound(
             timestamp_ms,
         } => {
             // 0 is a peer from before the field: the time received stands in (the core's rule).
-            let clock =
-                construct_core::rule_state::reactions::normalize_timestamp(timestamp_ms, now_ms);
+            let clock = construct_core::rule_state::chat::reactions::normalize_timestamp(
+                timestamp_ms,
+                now_ms,
+            );
             match storage.react(&target, &author, emoji.as_deref(), clock) {
                 Ok(true) => Ok(changed(storage, &target)),
                 Ok(false) => Ok(None),
@@ -3527,7 +3626,10 @@ mod tests {
             id: Some(header_id),
             content,
             payload,
-        } = crate::knst::decode(&framed)
+        } = crate::knst::decode_assembled(
+            id.into(),
+            construct_core::knst::Frame::parse(&framed).unwrap().body,
+        )
         else {
             panic!("a text frame is content");
         };
@@ -3717,14 +3819,17 @@ mod tests {
         order.insert(1, frames.len() - 1);
         let mut whole = None;
         for (n, i) in order.iter().enumerate() {
-            let crate::knst::Inbound::Chunk(chunk) = crate::knst::decode(&frames[*i]) else {
-                panic!("frame {i} is a chunk");
-            };
-            let held = storage
-                .hold_chunk("bob", &chunk, &format!("env-{n}"))
-                .unwrap();
-            assert_eq!(held.is_some(), n == order.len() - 1, "after frame {n}");
-            whole = held;
+            let frame = construct_core::knst::Frame::parse(&frames[*i]).unwrap();
+            let part = construct_core::orchestration::actions::MessagePart::from(frame);
+            let held = storage.accept_message_part("bob", &part).unwrap();
+            match held {
+                construct_store::PartOutcome::Complete(body) => {
+                    assert_eq!(n, order.len() - 1);
+                    whole = Some(body);
+                }
+                construct_store::PartOutcome::Waiting => assert_ne!(n, order.len() - 1),
+                construct_store::PartOutcome::Refused => panic!("frame refused"),
+            }
         }
         let crate::knst::Inbound::Content { content, .. } =
             crate::knst::decode_assembled(id.into(), &whole.unwrap())
@@ -3915,7 +4020,7 @@ mod tests {
         let frame = construct_core::knst::Frame::parse(&plaintext).expect("a KNST frame");
         assert_eq!(frame.content_type, crate::knst::CONTENT_DELIVERY_RECEIPT);
         let receipt =
-            crate::proto::signaling::v1::DeliveryReceipt::decode(frame.payload).expect("parses");
+            crate::proto::signaling::v1::DeliveryReceipt::decode(frame.body).expect("parses");
         let Some(crate::proto::signaling::v1::delivery_receipt::ReceiptType::Direct(direct)) =
             receipt.receipt_type
         else {
@@ -3975,6 +4080,27 @@ mod tests {
 
     fn test_task() -> Task {
         test_task_sending().0
+    }
+
+    #[tokio::test]
+    async fn invite_command_uses_the_orchestrators_device_key() {
+        let mut task = test_task();
+        let bundle = task.orchestrator.get_registration_bundle_fields().unwrap();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        task.handle_command(OrchestratorCommand::MintInvite {
+            user_id: OWN_ACCOUNT.into(),
+            server: "https://example.invalid".into(),
+            address: vec![7; 32],
+            reply,
+        })
+        .await;
+        let invite = result.await.unwrap().unwrap();
+        assert_eq!(invite.ttl, construct_core::invite::QR_TTL_SECONDS);
+        assert!(
+            invite
+                .verify(&bundle.verifying_key, &bundle.identity_public, invite.ts)
+                .is_ok()
+        );
     }
 
     /// A task, and what it queues for the sealed sender worker.
@@ -4367,7 +4493,10 @@ mod block_tests {
             Action::MessageDecrypted {
                 contact_id: device.into(),
                 message_id: "m1".into(),
-                plaintext: crate::knst::encode_text("hello", MESSAGE),
+                part: construct_core::orchestration::actions::MessagePart::from(
+                    construct_core::knst::Frame::parse(&crate::knst::encode_text("hello", MESSAGE))
+                        .unwrap(),
+                ),
             },
             &mut follow_ups,
         )
@@ -4410,6 +4539,32 @@ mod block_tests {
     }
 
     #[tokio::test]
+    async fn unsupported_parts_make_one_placeholder_and_blocked_senders_make_none() {
+        for blocked in [false, true] {
+            let (mut task, device) = task_with_bob(blocked);
+            let mut follow_ups = Vec::new();
+            for envelope in ["envelope-1", "envelope-2"] {
+                task.dispatch(
+                    Action::UnsupportedMessage {
+                        contact_id: device.clone(),
+                        message_id: envelope.into(),
+                        e2e_message_id: MESSAGE.into(),
+                        content_type: 31,
+                    },
+                    &mut follow_ups,
+                )
+                .await;
+            }
+            let messages = task.storage.get_messages(BOB, 10).unwrap();
+            assert_eq!(messages.len(), usize::from(!blocked));
+            if let Some(message) = messages.first() {
+                assert!(message.text.contains("update"));
+            }
+            assert_eq!(follow_ups.is_empty(), blocked);
+        }
+    }
+
+    #[tokio::test]
     async fn a_blocked_contacts_control_frames_are_not_applied() {
         for (blocked, name) in [(true, "bob"), (false, "Боб")] {
             let (mut task, device) = task_with_bob(blocked);
@@ -4423,7 +4578,7 @@ mod block_tests {
                 Action::ControlFrameDecrypted {
                     contact_id: device,
                     message_id: "m2".into(),
-                    content_type: crate::knst::CONTENT_PROFILE,
+                    control: construct_core::knst::ControlType::Profile,
                     body: profile.encode(),
                 },
                 &mut follow_ups,
@@ -4612,7 +4767,6 @@ mod crossing_open_tests {
                         &bob_identity,
                         &bob_device,
                     ))),
-                    content_type: 0,
                     envelope_session: None,
                 },
                 StreamMessageContext {
@@ -4677,7 +4831,6 @@ mod crossing_open_tests {
                 from: bob_device.into(),
                 data: wire.to_vec(),
                 sender_certificate: Some(Box::new(certificate(server, bob_identity, bob_device))),
-                content_type: 0,
                 envelope_session: None,
             },
             StreamMessageContext {

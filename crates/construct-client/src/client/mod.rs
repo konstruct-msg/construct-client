@@ -587,7 +587,7 @@ pub(crate) struct Client {
     /// An approved link's key record and starting cursor, until there is a store to write them to.
     pending_link: Option<(Vec<u8>, Option<String>)>,
     /// One device-key sign-in at a time, at most one a minute per route (the core's rule).
-    renewal: construct_core::rule_state::access_renewal::Renewal,
+    renewal: construct_core::rule_state::account::access_renewal::Renewal,
     /// Refused calls waiting for the running sign-in.
     renewal_waiters: Vec<tokio::sync::oneshot::Sender<bool>>,
 }

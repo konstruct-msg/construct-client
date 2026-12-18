@@ -15,7 +15,7 @@ use super::error::GrpcError;
 use super::framing::{decode_frame, encode_frame};
 use super::paths;
 use super::route::{self, Route};
-use construct_core::rule_state::transport_route::Lane;
+use construct_core::rule_state::network::transport_route::Lane;
 
 pub(crate) type H2SendReq = h2::client::SendRequest<Bytes>;
 
@@ -264,10 +264,10 @@ where
     R: FnOnce(String) -> RF,
     RF: std::future::Future<Output = bool>,
 {
-    use construct_core::rule_state::access_renewal::{
+    use construct_core::rule_state::account::access_renewal::{
         AfterCallFailure, CallFailure, after_call_failure,
     };
-    use construct_core::rule_state::send_failure::SendError;
+    use construct_core::rule_state::network::grpc::CallError as SendError;
     let e = match call().await {
         Err(e) => e,
         ok => return ok,
@@ -348,7 +348,7 @@ pub(crate) fn check_grpc_status(headers: &HeaderMap) -> Result<(), GrpcError> {
     if code == 16 {
         // Why it refused this device is a number, never the text (`DeviceRefusal`).
         let refusal = headers
-            .get(construct_core::rule_state::device_refusal::METADATA_KEY)
+            .get(construct_core::rule_state::account::device_refusal::METADATA_KEY)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         return Err(GrpcError::refused(msg, refusal));
@@ -477,12 +477,12 @@ mod tests {
         let e = check_grpc_status(&headers).unwrap_err();
         assert_eq!(
             e.device_refusal(),
-            construct_core::rule_state::device_refusal::Refusal::Removed
+            construct_core::rule_state::account::device_refusal::Refusal::Removed
         );
         headers.remove("construct-device-refusal");
         assert_eq!(
             check_grpc_status(&headers).unwrap_err().device_refusal(),
-            construct_core::rule_state::device_refusal::Refusal::Unspecified,
+            construct_core::rule_state::account::device_refusal::Refusal::Unspecified,
             "the text alone"
         );
     }

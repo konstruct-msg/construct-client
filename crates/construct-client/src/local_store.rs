@@ -11,13 +11,23 @@ use anyhow::{Context, Result, anyhow};
 use construct_core::cfe::{self, CfeMessageType};
 use construct_core::rule_state;
 use construct_store::{
-    Chat, Contact, IssuedInvite, Message, OwnProfile, PeerDevice, PendingChunk, Reaction, Store,
+    Chat, Contact, IssuedInvite, Message, OwnProfile, PartOutcome, PeerDevice, Reaction, Store,
     delivery, payload,
 };
 
 pub use crate::content::{Attachment, MediaInfo, Quote};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+// Earlier builds wrote JSON; migrate these records until LEGACY_JSON_UNTIL.
+fn looks_like_legacy_json(data: &[u8]) -> bool {
+    matches!(
+        data.iter()
+            .copied()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')),
+        Some(b'{') | Some(b'[')
+    )
+}
 
 // ── What the screens read ─────────────────────────────────────────────────────
 
@@ -63,9 +73,6 @@ const PREF_DELIVERY_RECEIPTS: &str = "pref.delivery_receipts";
 const PREF_DISCOVERABLE: &str = "pref.discoverable";
 const PREF_MEDIA: &str = "pref.media";
 const PREF_MEDIA_LOCAL_KEY: &str = "media.local_key.";
-
-/// How long a split message waits for its missing frames (iOS `PendingReassemblyStore`).
-const CHUNK_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// The rows a history export reads: messages with their chat's peer, oldest first.
 pub(crate) struct HistoryRows {
@@ -476,7 +483,7 @@ impl LocalStore {
         let Some(kept) = self.secure_load(key)? else {
             return Ok(None);
         };
-        if cfe::looks_like_legacy_json(&kept) {
+        if looks_like_legacy_json(&kept) {
             let value: T = serde_json::from_slice(&kept)
                 .with_context(|| format!("{key}: JSON from an earlier build does not read"))?;
             self.save_state(key, ty, &value)?;
@@ -507,7 +514,7 @@ impl LocalStore {
                 return Default::default();
             }
         };
-        if cfe::looks_like_legacy_json(&kept) {
+        if looks_like_legacy_json(&kept) {
             let notice: crate::mailbox_gap::Notice =
                 serde_json::from_slice(&kept).unwrap_or_else(|e| {
                     tracing::warn!(
@@ -764,7 +771,7 @@ impl LocalStore {
             .reactions(target)?
             .into_iter()
             .find(|r| r.reactor_user_id == reactor);
-        use construct_core::rule_state::reactions;
+        use construct_core::rule_state::chat::reactions;
         let held = held.map(|r| reactions::Row {
             emoji: r.emoji,
             timestamp_ms: r.timestamp_ms,
@@ -799,35 +806,29 @@ impl LocalStore {
         Ok(self.store.delete_message(id)?)
     }
 
-    /// Hold one frame of `sender`'s split message. Returns the whole payload once every frame is
-    /// in — and forgets the frames — else `None`. A frame decrypts once (its ratchet key is gone
-    /// after), so the frames are kept on disk, not in memory.
-    pub fn hold_chunk(
+    /// Hand every decrypted message part to the store's shared reassembly rule.
+    pub fn accept_message_part(
         &self,
         sender: &str,
-        chunk: &crate::knst::Chunk,
-        envelope_id: &str,
-    ) -> Result<Option<Vec<u8>>> {
+        part: &construct_core::orchestration::actions::MessagePart,
+    ) -> Result<PartOutcome> {
         let now = now_ms();
-        self.store
-            .forget_pending_chunks_before(now - CHUNK_RETENTION_MS)?;
-        self.store.add_pending_chunk(&PendingChunk {
-            sender_id: sender.to_string(),
-            message_id: chunk.id.clone(),
-            chunk_index: chunk.index.into(),
-            total_chunks: chunk.total.into(),
-            plaintext_length: chunk.plaintext_length.into(),
-            content_type: chunk.content_type,
-            payload: chunk.payload.clone(),
-            envelope_id: Some(envelope_id.to_string()),
-            received_at: now,
-        })?;
-        if self.store.pending_chunk_count(sender, &chunk.id)? < u32::from(chunk.total) {
-            return Ok(None);
+        for lost in self.store.give_up_message_parts(now)? {
+            tracing::warn!(sender = %lost.sender_id, message = %lost.message_id,
+                held = lost.held, total = lost.total, "message parts expired");
         }
-        let held = self.store.pending_chunks(sender, &chunk.id)?;
-        self.store.delete_pending_chunks(sender, &chunk.id)?;
-        Ok(assemble(&held, chunk.total))
+        Ok(self.store.accept_message_part(
+            sender,
+            construct_store::MessagePart {
+                content_type: part.content_type,
+                message_id: part.e2e_message_id.clone(),
+                index: part.index,
+                total: part.total,
+                length: part.length,
+                body: part.body.clone(),
+            },
+            now,
+        )?)
     }
 
     /// Up to `limit` most recent messages with `peer`, oldest first.
@@ -942,7 +943,7 @@ impl LocalStore {
         let Some(kept) = self.secure_load(BLOCK_WISHES_KEY)? else {
             return Ok(Default::default());
         };
-        if cfe::looks_like_legacy_json(&kept) {
+        if looks_like_legacy_json(&kept) {
             // Earlier builds' JSON only, until LEGACY_JSON_UNTIL (2027-01-31).
             let wishes =
                 serde_json::from_slice(&kept).context("earlier block wishes do not read")?;
@@ -1138,32 +1139,6 @@ fn preview(msg: &StoredMessage) -> String {
         (Some(_), false) => format!("📎 {}", msg.text),
         (None, _) => msg.text.clone(),
     }
-}
-
-/// The frames of a split message joined in order and cut to the length they declare. `None`
-/// when one is missing or they disagree about the message.
-fn assemble(held: &[PendingChunk], total: u16) -> Option<Vec<u8>> {
-    let first = held.first()?;
-    let whole = held.len() == usize::from(total)
-        && held.iter().enumerate().all(|(i, c)| {
-            c.chunk_index as usize == i
-                && c.total_chunks == u32::from(total)
-                && c.plaintext_length == first.plaintext_length
-                && c.content_type == first.content_type
-        });
-    if !whole {
-        return None;
-    }
-    let mut payload: Vec<u8> = held
-        .iter()
-        .flat_map(|c| c.payload.iter().copied())
-        .collect();
-    let length = usize::try_from(first.plaintext_length).ok()?;
-    if length > payload.len() {
-        return None;
-    }
-    payload.truncate(length);
-    Some(payload)
 }
 
 /// Redis stream ids compare as `(ms, seq)`; anything else falls back to string order.
@@ -1442,30 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn split_frames_join_in_order_and_lose_their_padding() {
-        let chunk = |index: u32, payload: &[u8]| PendingChunk {
-            sender_id: "bob".into(),
-            message_id: "m".into(),
-            chunk_index: index,
-            total_chunks: 2,
-            plaintext_length: 5,
-            content_type: 1,
-            payload: payload.to_vec(),
-            envelope_id: None,
-            received_at: 0,
-        };
-        assert_eq!(
-            assemble(&[chunk(0, b"abc"), chunk(1, b"de\0\0")], 2).as_deref(),
-            Some(&b"abcde"[..])
-        );
-        // A frame missing, or one that says it is another message's, joins nothing.
-        assert_eq!(assemble(&[chunk(0, b"abc")], 2), None);
-        let mut stray = chunk(1, b"de");
-        stray.plaintext_length = 9;
-        assert_eq!(assemble(&[chunk(0, b"abc"), stray], 2), None);
-    }
-
-    #[test]
     fn the_stream_cursor_only_moves_forward() {
         let s = LocalStore::open_in_memory().unwrap();
         assert!(s.save_stream_cursor("1000-1").unwrap());
@@ -1483,7 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_contact_takes_its_messages_and_devices() {
+    fn deleting_a_contact_takes_messages_and_keeps_device_routing() {
         let s = LocalStore::open_in_memory().unwrap();
         s.upsert_contact(&StoredContact {
             user_id: "alice".into(),
@@ -1500,7 +1451,10 @@ mod tests {
 
         assert!(s.get_contacts().unwrap().is_empty());
         assert!(s.get_messages("alice", 10).unwrap().is_empty());
-        assert!(s.peer_devices().unwrap().is_empty());
+        assert_eq!(
+            s.peer_devices().unwrap(),
+            vec![("alice".into(), "dev".into(), vec![1u8; 32])]
+        );
     }
 
     fn profile(

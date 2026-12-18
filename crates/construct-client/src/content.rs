@@ -7,7 +7,7 @@
 //! delete is never sent by any client and is not applied. What a reaction may be, and which of two
 //! wins, is the core's `reactions` rule, the same on iOS and Android (construct-docs todo 378).
 
-use construct_core::rule_state::reactions;
+use construct_core::rule_state::chat::reactions;
 use prost::Message;
 
 use crate::proto::messaging::v1::{
