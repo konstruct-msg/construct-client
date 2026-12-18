@@ -1483,7 +1483,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_contact_takes_its_messages_and_devices() {
+    fn deleting_a_contact_takes_its_messages_and_keeps_the_device_cache() {
         let s = LocalStore::open_in_memory().unwrap();
         s.upsert_contact(&StoredContact {
             user_id: "alice".into(),
@@ -1500,7 +1500,12 @@ mod tests {
 
         assert!(s.get_contacts().unwrap().is_empty());
         assert!(s.get_messages("alice", 10).unwrap().is_empty());
-        assert!(s.peer_devices().unwrap().is_empty());
+        // The routing cache stays so a DECRYPTION_ERROR can still reach the device
+        // (`deleting-a-contact-keeps-the-device-routing-cache`).
+        assert_eq!(
+            s.peer_devices().unwrap(),
+            vec![("alice".to_string(), "dev".to_string(), vec![1u8; 32])]
+        );
     }
 
     fn profile(
