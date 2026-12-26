@@ -151,6 +151,10 @@ pub struct LocalStore {
 }
 
 impl LocalStore {
+    pub(crate) fn opened_messages(&self) -> construct_core::orchestration::opened::Opened {
+        construct_core::orchestration::opened::Opened::new(self.store.clone())
+    }
+
     pub fn new(store: Store, own_account: &str) -> Self {
         Self {
             store: Arc::new(store),

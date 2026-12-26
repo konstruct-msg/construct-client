@@ -12,8 +12,8 @@
 //! The blobs live in `secure_store`, inside the SQLCipher database.
 
 use construct_core::cfe::{CfeMessageType, CfePrivateKeysV1, decode_as};
-use construct_core::crypto::client_api::ClassicClient;
-use construct_core::crypto::suites::classic::ClassicSuiteProvider;
+use construct_core::crypto::keys::ClassicKeys;
+
 use construct_core::orchestration::orchestrator::Orchestrator;
 use ed25519_dalek::Signer;
 
@@ -39,19 +39,38 @@ const CLASSIC_SPK_SUITE: u8 = 0x01;
 
 /// The core's client: from the saved key record, or — the first launch after this code — from
 /// the four classic secrets the session file holds.
-pub fn restore_client(
+pub fn restore_keys(
     storage: &LocalStore,
     identity: Vec<u8>,
     signing: Vec<u8>,
     spk: Vec<u8>,
     spk_sig: Vec<u8>,
-) -> Result<ClassicClient<ClassicSuiteProvider>, String> {
-    if let Ok(Some(record)) = storage.secure_load(KEY_RECORD) {
+) -> Result<ClassicKeys, String> {
+    if let Some(record) = storage.secure_load(KEY_RECORD).map_err(|e| e.to_string())? {
         let keys = decode_as::<CfePrivateKeysV1>(&record, CfeMessageType::PrivateKeys)
             .map_err(|e| format!("key record decode: {e}"))?;
-        return ClassicClient::from_private_keys_cfe(keys);
+        return ClassicKeys::from_record(keys, construct_core::utils::time::now())
+            .map_err(|e| e.to_string());
     }
-    ClassicClient::from_keys(identity, signing, spk, spk_sig).map_err(|e| e.to_string())
+    // The core derives the public fields when restoring the four legacy session secrets.
+    ClassicKeys::from_record(
+        CfePrivateKeysV1 {
+            suite_id: 1,
+            ik_priv: identity.into(),
+            sk_priv: signing.into(),
+            spk_priv: spk.into(),
+            spk_sig: spk_sig.into(),
+            spk_id: 0,
+            ik_pub: Default::default(),
+            vk_pub: Default::default(),
+            spk_pub: Default::default(),
+            old_spks: vec![],
+            pending_spk: None,
+            hybrid_sig_priv: None,
+        },
+        construct_core::utils::time::now(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Restore the prekeys into a fresh orchestrator, then make sure the hybrid key exists and the
@@ -80,7 +99,9 @@ pub fn restore_prekeys(
         }
         _ => whole = false,
     }
-    orchestrator.ensure_hybrid_signature_key()?;
+    orchestrator
+        .ensure_hybrid_signature_key()
+        .map_err(|e| e.to_string())?;
     save_key_record(orchestrator, storage)?;
     Ok(whole)
 }
@@ -96,14 +117,16 @@ pub fn save_one_time_prekeys(
     orchestrator: &Orchestrator,
     storage: &LocalStore,
 ) -> Result<(), String> {
-    let blob = orchestrator.export_otpks_cfe()?;
+    let blob = orchestrator.export_otpks_cfe().map_err(|e| e.to_string())?;
     storage
         .secure_save(ONE_TIME_PREKEYS, &blob)
         .map_err(|e| format!("one-time prekeys save: {e}"))
 }
 
 pub fn save_kyber_prekeys(orchestrator: &Orchestrator, storage: &LocalStore) -> Result<(), String> {
-    let blob = orchestrator.export_kyber_prekeys_cfe()?;
+    let blob = orchestrator
+        .export_kyber_prekeys_cfe()
+        .map_err(|e| e.to_string())?;
     storage
         .secure_save(KYBER_PREKEYS, &blob)
         .map_err(|e| format!("Kyber prekeys save: {e}"))
@@ -139,7 +162,9 @@ pub fn prepare_publish(
     signing_secret: &[u8],
     force_replace: bool,
 ) -> Result<Option<Publish>, String> {
-    let current = orchestrator.current_kyber_spk_upload()?;
+    let current = orchestrator
+        .current_kyber_spk_upload()
+        .map_err(|e| e.to_string())?;
     if let Some(spk) = &current
         && !force_replace
         && storage.secure_load(PUBLISHED).ok().flatten()
@@ -150,15 +175,21 @@ pub fn prepare_publish(
     let rotating = current.is_none();
     let kyber_spk = match current {
         Some(spk) => spk,
-        None => orchestrator.begin_kyber_spk_rotation()?,
+        None => orchestrator
+            .begin_kyber_spk_rotation()
+            .map_err(|e| e.to_string())?,
     };
     save_kyber_prekeys(orchestrator, storage)?;
-    let kyber_one_time = orchestrator.generate_kyber_one_time_prekeys(KYBER_ONE_TIME_BATCH)?;
+    let kyber_one_time = orchestrator
+        .generate_kyber_one_time_prekeys(KYBER_ONE_TIME_BATCH)
+        .map_err(|e| e.to_string())?;
     save_kyber_prekeys(orchestrator, storage)?;
     let one_time = orchestrator.generate_otpks(CLASSIC_ONE_TIME_BATCH)?;
     save_one_time_prekeys(orchestrator, storage)?;
 
-    let hybrid_identity = orchestrator.ensure_hybrid_signature_key()?;
+    let hybrid_identity = orchestrator
+        .ensure_hybrid_signature_key()
+        .map_err(|e| e.to_string())?;
     save_key_record(orchestrator, storage)?;
     let signing_key = ed25519_dalek::SigningKey::from_bytes(
         signing_secret
@@ -172,10 +203,12 @@ pub fn prepare_publish(
         .to_bytes()
         .to_vec();
     let classic_spk = orchestrator
-        .get_registration_bundle_fields()?
+        .get_registration_bundle_fields()
+        .map_err(|e| e.to_string())?
         .signed_prekey_public;
-    let signed_pre_key_hybrid_signature =
-        orchestrator.sign_hybrid_prekey(CLASSIC_SPK_SUITE, &classic_spk)?;
+    let signed_pre_key_hybrid_signature = orchestrator
+        .sign_hybrid_prekey(CLASSIC_SPK_SUITE, &classic_spk)
+        .map_err(|e| e.to_string())?;
 
     Ok(Some(Publish {
         kyber_spk_id: kyber_spk.key_id,
@@ -302,42 +335,34 @@ async fn rotate_signed_prekeys(
     grpc: &crate::grpc::GrpcClient,
     device_id: &str,
 ) -> Result<(), String> {
-    let (spk_id, spk_public, spk_signature) = orchestrator.rotate_spk()?;
+    let rotation = orchestrator
+        .begin_spk_rotation()
+        .map_err(|e| e.to_string())?;
     save_key_record(orchestrator, storage)?;
-    let spk_hybrid_signature = orchestrator.sign_hybrid_prekey(CLASSIC_SPK_SUITE, &spk_public)?;
-    let kyber_spk = orchestrator.begin_kyber_spk_rotation()?;
     save_kyber_prekeys(orchestrator, storage)?;
-    let kyber_spk_id = kyber_spk.key_id;
+    let spk_id = rotation.classic.key_id;
+    let kyber_spk_id = rotation.kyber.key_id;
     let result = crate::grpc::rotate_signed_prekey(
         grpc,
         device_id,
         crate::grpc::SignedPrekeyRotation {
             spk_id,
-            spk_public,
-            spk_signature,
-            spk_hybrid_signature,
-            kyber_spk,
+            spk_public: rotation.classic.public_key,
+            spk_signature: rotation.classic.signature,
+            spk_hybrid_signature: rotation.classic.hybrid_signature,
+            kyber_spk: rotation.kyber,
         },
     )
     .await;
-    match result {
-        Ok(()) => {
-            orchestrator.commit_kyber_spk_rotation();
-            save_kyber_prekeys(orchestrator, storage)?;
-            storage
-                .secure_save(PUBLISHED, &published_mark(device_id, kyber_spk_id))
-                .map_err(|e| format!("publish mark save: {e}"))?;
-            tracing::info!(spk_id, kyber_spk_id, "signed prekeys rotated");
-            Ok(())
-        }
-        Err(e) => {
-            if !e.is_retryable_transport() {
-                orchestrator.rollback_kyber_spk_rotation();
-                save_kyber_prekeys(orchestrator, storage)?;
-            }
-            Err(format!("RotateSignedPreKey: {e}"))
-        }
+    result.map_err(|e| format!("RotateSignedPreKey: {e}"))?;
+    if !orchestrator.commit_spk_rotation(spk_id, kyber_spk_id) {
+        return Err("server accepted a different pending rotation".into());
     }
+    save_key_record(orchestrator, storage)?;
+    save_kyber_prekeys(orchestrator, storage)?;
+    storage
+        .secure_save(PUBLISHED, &published_mark(device_id, kyber_spk_id))
+        .map_err(|e| e.to_string())
 }
 
 /// `count` more one-time prekeys of each kind, saved before they go up.
@@ -350,7 +375,9 @@ async fn replenish(
 ) -> Result<(), String> {
     let one_time = orchestrator.generate_otpks(count)?;
     save_one_time_prekeys(orchestrator, storage)?;
-    let kyber = orchestrator.generate_kyber_one_time_prekeys(count)?;
+    let kyber = orchestrator
+        .generate_kyber_one_time_prekeys(count)
+        .map_err(|e| e.to_string())?;
     save_kyber_prekeys(orchestrator, storage)?;
     crate::grpc::append_one_time_prekeys(grpc, device_id, one_time, kyber)
         .await
@@ -362,7 +389,10 @@ mod tests {
     use super::*;
 
     fn orchestrator() -> Orchestrator {
-        Orchestrator::new(ClassicClient::new().expect("client"), "device".into())
+        Orchestrator::new(
+            ClassicKeys::generate(construct_core::utils::time::now()).expect("client"),
+            "device".into(),
+        )
     }
 
     #[test]
@@ -374,7 +404,7 @@ mod tests {
             .hybrid_signature_public_key()
             .expect("hybrid key made");
 
-        let client = restore_client(&storage, vec![], vec![], vec![], vec![]).expect("restores");
+        let client = restore_keys(&storage, vec![], vec![], vec![], vec![]).expect("restores");
         let mut second = Orchestrator::new(client, "device".into());
         restore_prekeys(&mut second, &storage).unwrap();
 
@@ -391,7 +421,7 @@ mod tests {
         save_kyber_prekeys(&first, &storage).unwrap();
         save_one_time_prekeys(&first, &storage).unwrap();
 
-        let client = restore_client(&storage, vec![], vec![], vec![], vec![]).unwrap();
+        let client = restore_keys(&storage, vec![], vec![], vec![], vec![]).unwrap();
         let mut second = Orchestrator::new(client, "device".into());
         assert!(restore_prekeys(&mut second, &storage).unwrap());
 
@@ -419,7 +449,7 @@ mod tests {
         first.commit_kyber_spk_rotation();
         save_kyber_prekeys(&first, &storage).unwrap();
 
-        let client = restore_client(&storage, vec![], vec![], vec![], vec![]).unwrap();
+        let client = restore_keys(&storage, vec![], vec![], vec![], vec![]).unwrap();
         let mut second = Orchestrator::new(client, "device".into());
         assert!(!restore_prekeys(&mut second, &storage).unwrap());
     }
@@ -450,10 +480,12 @@ mod tests {
             .get_registration_bundle_fields()
             .unwrap()
             .signed_prekey_public;
-        let (_, new, _) = first.rotate_spk().unwrap();
+        let rotation = first.begin_spk_rotation().unwrap();
+        let new = rotation.classic.public_key;
+        assert!(first.commit_spk_rotation(rotation.classic.key_id, rotation.kyber.key_id));
         save_key_record(&first, &storage).unwrap();
 
-        let client = restore_client(&storage, vec![], vec![], vec![], vec![]).unwrap();
+        let client = restore_keys(&storage, vec![], vec![], vec![], vec![]).unwrap();
         let second = Orchestrator::new(client, "device".into());
         assert_eq!(
             second

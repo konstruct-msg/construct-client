@@ -4,14 +4,8 @@
 
 use anyhow::{Context, Result};
 
+use construct_core::device_id::derive_device_id;
 use construct_core::rule_state::account::device_join::{End, Join, Step};
-use construct_core::{
-    crypto::{
-        SuiteID,
-        keys::{Ed25519KeyPair, X25519KeyPair, build_prologue},
-    },
-    device_id::derive_device_id,
-};
 use ed25519_dalek::Signer;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
@@ -75,51 +69,16 @@ pub async fn register_new_device(
 
     // 1. Generate device keys — each step has a minimum display time
     step(RegistrationStep::GeneratingSigningKey);
-    let signing_pair = Ed25519KeyPair::generate();
-    sleep(Duration::from_millis(MIN_STEP_MS)).await;
-
-    step(RegistrationStep::GeneratingIdentityKey);
-    let identity_pair = X25519KeyPair::generate();
-    sleep(Duration::from_millis(MIN_STEP_MS)).await;
-
-    step(RegistrationStep::GeneratingPreKey);
-    let spk_pair = X25519KeyPair::generate();
-    sleep(Duration::from_millis(MIN_STEP_MS)).await;
-
-    step(RegistrationStep::SigningPreKey);
-    // 2. Derive device_id from identity public key
-    let device_id = derive_device_id(&identity_pair.public_key);
-    // 3. Sign the SPK: prologue || spk_public_key (standard X3DH SPK signing)
-    let prologue = build_prologue(SuiteID::CLASSIC);
-    let mut spk_msg = prologue;
-    spk_msg.extend_from_slice(&spk_pair.public_key);
-    let sk = signing_pair.get_signing_key();
-    let spk_sig = sk.sign(&spk_msg);
-    sleep(Duration::from_millis(MIN_STEP_MS)).await;
-
-    // 4. Build CFE-encoded private keys blob
-    use construct_core::{
-        cfe::{CfePrivateKeysV1, encode},
-        crypto::SecretBytes,
-    };
-    use serde_bytes::ByteBuf;
-    let private_keys = CfePrivateKeysV1 {
-        suite_id: 1, // CLASSIC
-        ik_priv: SecretBytes::from_slice(&identity_pair.private_key[..]),
-        sk_priv: SecretBytes::from_slice(&signing_pair.private_key[..]),
-        spk_priv: SecretBytes::from_slice(&spk_pair.private_key[..]),
-        spk_sig: ByteBuf::from(spk_sig.to_bytes().to_vec()),
-        spk_id: 0,
-        ik_pub: ByteBuf::from(identity_pair.public_key.to_vec()),
-        vk_pub: ByteBuf::from(signing_pair.public_key.to_vec()),
-        spk_pub: ByteBuf::from(spk_pair.public_key.to_vec()),
-        old_spks: vec![],
-        hybrid_sig_priv: None,
-    };
-    let keys_cfe_data = encode(
-        construct_core::cfe::CfeMessageType::PrivateKeys,
-        &private_keys,
-    )?;
+    let keys = new_device_keys(None)?;
+    for progress in [
+        RegistrationStep::GeneratingIdentityKey,
+        RegistrationStep::GeneratingPreKey,
+        RegistrationStep::SigningPreKey,
+    ] {
+        sleep(Duration::from_millis(MIN_STEP_MS)).await;
+        step(progress);
+    }
+    let device_id = keys.session_secrets.device_id.clone();
 
     // 5. Brief "Connecting" confirmation
     step(RegistrationStep::Connecting);
@@ -149,10 +108,10 @@ pub async fn register_new_device(
     sleep(Duration::from_millis(MIN_STEP_MS)).await;
 
     let pubs = crate::grpc::device_public_keys(
-        &signing_pair.public_key,
-        &identity_pair.public_key,
-        &spk_pair.public_key,
-        &spk_sig.to_bytes(),
+        &keys.verifying_key,
+        &keys.identity_public,
+        &keys.signed_prekey_public,
+        &keys.signed_prekey_signature,
     );
     let tokens = crate::grpc::register_device(
         client,
@@ -168,19 +127,14 @@ pub async fn register_new_device(
     let access_token = tokens.access_token;
     let refresh_token = tokens.refresh_token;
     let expires_at = tokens.expires_at;
-    let _ = keys_cfe_data;
 
     // 7. Build session (caller is responsible for saving — encrypted or plaintext)
     let session = Session {
-        signing_key_hex: hex::encode(*signing_pair.private_key),
-        identity_key_hex: hex::encode(*identity_pair.private_key),
-        device_id: device_id.clone(),
         user_id: user_id.clone(),
         access_token: access_token.clone(),
         refresh_token: refresh_token.clone(),
         expires_at,
-        spk_key_hex: hex::encode(*spk_pair.private_key),
-        spk_sig_hex: hex::encode(spk_sig.to_bytes()),
+        ..keys.session_secrets
     };
 
     Ok(AuthResult {
@@ -356,24 +310,12 @@ struct NewDeviceKeys {
 /// hybrid signature key, all in one key record — whatever the old device vouches for names the
 /// hybrid key, so it exists before any code or proof does, and is kept.
 fn new_device_keys(link_secret: Option<&[u8]>) -> Result<NewDeviceKeys> {
-    use construct_core::crypto::client_api::ClassicClient;
+    use construct_core::crypto::keys::ClassicKeys;
     use construct_core::orchestration::orchestrator::Orchestrator;
 
-    let signing_pair = Ed25519KeyPair::generate();
-    let identity_pair = X25519KeyPair::generate();
-    let spk_pair = X25519KeyPair::generate();
-    let device_id = derive_device_id(&identity_pair.public_key);
-    let mut spk_msg = build_prologue(SuiteID::CLASSIC);
-    spk_msg.extend_from_slice(&spk_pair.public_key);
-    let spk_sig = signing_pair.get_signing_key().sign(&spk_msg);
-
-    let client = ClassicClient::from_keys(
-        identity_pair.private_key.to_vec(),
-        signing_pair.private_key.to_vec(),
-        spk_pair.private_key.to_vec(),
-        spk_sig.to_bytes().to_vec(),
-    )
-    .map_err(|e| anyhow::anyhow!("keys: {e}"))?;
+    let client = ClassicKeys::generate(construct_core::utils::time::now())?;
+    let bundle = client.registration_bundle();
+    let device_id = derive_device_id(&bundle.identity_public);
     let mut orchestrator = Orchestrator::new(client, device_id.clone());
     let hybrid_public = orchestrator
         .ensure_hybrid_signature_key()
@@ -386,23 +328,27 @@ fn new_device_keys(link_secret: Option<&[u8]>) -> Result<NewDeviceKeys> {
         .transpose()
         .map_err(|e| anyhow::anyhow!("link key proof: {e:?}"))?;
 
+    let record: construct_core::cfe::CfePrivateKeysV1 = construct_core::cfe::decode_as(
+        &key_record,
+        construct_core::cfe::CfeMessageType::PrivateKeys,
+    )?;
     Ok(NewDeviceKeys {
         session_secrets: Session {
-            signing_key_hex: hex::encode(*signing_pair.private_key),
-            identity_key_hex: hex::encode(*identity_pair.private_key),
+            signing_key_hex: hex::encode(record.sk_priv.as_ref()),
+            identity_key_hex: hex::encode(record.ik_priv.as_ref()),
             device_id,
             user_id: String::new(),
             access_token: String::new(),
             refresh_token: String::new(),
             expires_at: 0,
-            spk_key_hex: hex::encode(*spk_pair.private_key),
-            spk_sig_hex: hex::encode(spk_sig.to_bytes()),
+            spk_key_hex: hex::encode(record.spk_priv.as_ref()),
+            spk_sig_hex: hex::encode(record.spk_sig.as_slice()),
         },
         key_record,
-        identity_public: identity_pair.public_key.to_vec(),
-        verifying_key: signing_pair.public_key.to_vec(),
-        signed_prekey_public: spk_pair.public_key.to_vec(),
-        signed_prekey_signature: spk_sig.to_bytes().to_vec(),
+        identity_public: record.ik_pub.into_vec(),
+        verifying_key: record.vk_pub.into_vec(),
+        signed_prekey_public: record.spk_pub.into_vec(),
+        signed_prekey_signature: record.spk_sig.as_slice().to_vec(),
         hybrid_public,
         link_key_proof,
     })
@@ -472,7 +418,7 @@ mod tests {
 
     #[test]
     fn the_link_code_commits_to_the_keys_the_record_holds() {
-        use construct_core::crypto::client_api::ClassicClient;
+        use construct_core::crypto::keys::ClassicKeys;
         use construct_core::orchestration::orchestrator::Orchestrator;
         let prep = prepare_join().unwrap();
 
@@ -482,7 +428,7 @@ mod tests {
         )
         .unwrap();
         let restored = Orchestrator::new(
-            ClassicClient::from_private_keys_cfe(keys).unwrap(),
+            ClassicKeys::from_record(keys, construct_core::utils::time::now()).unwrap(),
             prep.request.device_id.clone(),
         );
         let hybrid = restored
@@ -509,7 +455,7 @@ mod tests {
     /// the record holds — the ones this device will publish and the old device vouches for.
     #[test]
     fn the_link_proof_is_over_the_keys_the_record_holds() {
-        use construct_core::crypto::client_api::ClassicClient;
+        use construct_core::crypto::keys::ClassicKeys;
         use construct_core::orchestration::orchestrator::Orchestrator;
         let secret = [7u8; 32];
         let keys = new_device_keys(Some(&secret)).unwrap();
@@ -520,7 +466,7 @@ mod tests {
         )
         .unwrap();
         let restored = Orchestrator::new(
-            ClassicClient::from_private_keys_cfe(record).unwrap(),
+            ClassicKeys::from_record(record, construct_core::utils::time::now()).unwrap(),
             keys.session_secrets.device_id.clone(),
         );
         let hybrid = restored

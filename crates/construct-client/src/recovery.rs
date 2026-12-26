@@ -346,7 +346,7 @@ mod tests {
     /// `setup = label ‖ lp(account_id) ‖ BE64(timestamp) ‖ public_key(1984)`, spelled out here so
     /// that signing and checking do not share a mistake.
     fn setup_verifies(account: &str, public_key: &[u8], signature: &[u8], timestamp: i64) -> bool {
-        use construct_core::crypto::{provider::CryptoProvider, suites::hybrid};
+        use construct_core::crypto::hybrid_signature;
         if public_key.len() != 1984 {
             return false;
         }
@@ -355,7 +355,7 @@ mod tests {
         message.extend_from_slice(account.as_bytes());
         message.extend_from_slice(&timestamp.to_be_bytes());
         message.extend_from_slice(public_key);
-        hybrid::HybridSuiteProvider::verify(&public_key.to_vec(), &message, signature).is_ok()
+        hybrid_signature::verify(public_key, &message, signature).is_ok()
     }
 
     fn store() -> LocalStore {

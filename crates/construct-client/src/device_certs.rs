@@ -245,40 +245,27 @@ mod tests {
 
     /// A device's entry in a `GetPreKeyBundles` answer, with the core that holds its keys.
     fn device() -> (Orchestrator, DevicePreKeyBundle) {
-        use construct_core::crypto::client_api::ClassicClient;
-        use construct_core::crypto::keys::{Ed25519KeyPair, X25519KeyPair};
-        use ed25519_dalek::Signer;
-
-        let signing = Ed25519KeyPair::generate();
-        let identity = X25519KeyPair::generate();
-        let spk = X25519KeyPair::generate();
-        let device_id = construct_core::device_id::derive_device_id(&identity.public_key);
-        let client = ClassicClient::from_keys(
-            identity.private_key.to_vec(),
-            signing.private_key.to_vec(),
-            spk.private_key.to_vec(),
-            vec![0u8; 64],
-        )
-        .expect("keys");
+        use construct_core::crypto::keys::ClassicKeys;
+        let client = ClassicKeys::generate(construct_core::utils::time::now()).unwrap();
+        let bundle = client.registration_bundle();
+        let device_id = construct_core::device_id::derive_device_id(&bundle.identity_public);
         let mut orchestrator = Orchestrator::new(client, device_id.clone());
         let hybrid = orchestrator
             .ensure_hybrid_signature_key()
             .expect("hybrid key");
-        let binding = signing
-            .get_signing_key()
-            .sign(&Orchestrator::build_hybrid_identity_bind_message(&hybrid))
-            .to_bytes()
-            .to_vec();
+        let binding = orchestrator
+            .sign_with_device_key(&Orchestrator::build_hybrid_identity_bind_message(&hybrid))
+            .unwrap();
         let entry = DevicePreKeyBundle {
             device_id,
             bundle: Some(PreKeyBundle {
-                identity_key: identity.public_key.to_vec().into(),
-                signed_pre_key: spk.public_key.to_vec().into(),
+                identity_key: bundle.identity_public.into(),
+                signed_pre_key: bundle.signed_prekey_public.into(),
                 hybrid_identity_key: Some(hybrid.into()),
                 hybrid_identity_signature: Some(binding.into()),
                 ..Default::default()
             }),
-            verifying_key: signing.public_key.to_vec().into(),
+            verifying_key: bundle.verifying_key.into(),
             ..Default::default()
         };
         (orchestrator, entry)

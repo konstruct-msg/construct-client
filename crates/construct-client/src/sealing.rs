@@ -15,9 +15,8 @@
 //! `content_type` stays unspecified, except a boxed DECRYPTION_ERROR (28), the one body the core
 //! does not frame.
 
-use construct_core::crypto::sealed_sender::{
-    SenderCertificate, envelope::EnvelopeKind, open_with_x25519_secret, seal_to_x25519_public,
-};
+use construct_core::crypto::sealed_sender::{SenderCertificate, envelope::EnvelopeKind};
+use construct_core::crypto::x25519_box::{open_with_x25519_secret, seal_to_x25519_public};
 use construct_core::orchestration::orchestrator::Orchestrator;
 use prost::Message;
 use rand::RngCore;
@@ -212,7 +211,7 @@ mod tests {
 
     fn orchestrator() -> Orchestrator {
         let client =
-            construct_core::crypto::client_api::ClassicClient::<ClassicSuiteProvider>::new()
+            construct_core::crypto::keys::ClassicKeys::generate(construct_core::utils::time::now())
                 .expect("client");
         Orchestrator::new(client, "me".into())
     }

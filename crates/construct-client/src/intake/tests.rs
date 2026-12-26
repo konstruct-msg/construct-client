@@ -116,22 +116,25 @@ fn a_contacts_key_is_kept_by_account_and_only_moves_forward() {
     let local = crate::local_store::LocalStore::open_in_memory().unwrap();
     let store = Store(&local);
     assert_eq!(store.peer("bob"), None);
-    assert!(store.offer_peer("Bob", &key(2, 2)));
+    assert!(store.offer_peer("Bob", &key(2, 2)).unwrap());
     assert_eq!(
         store.peer("bob"),
         Some(key(2, 2)),
         "filed by the account, any case"
     );
-    assert!(!store.offer_peer("bob", &key(1, 1)), "a late card");
-    assert!(!store.offer_peer("bob", &key(2, 3)), "the same generation");
+    assert!(!store.offer_peer("bob", &key(1, 1)).unwrap(), "a late card");
+    assert!(
+        !store.offer_peer("bob", &key(2, 3)).unwrap(),
+        "the same generation"
+    );
     assert_eq!(store.peer("bob"), Some(key(2, 2)));
-    assert!(store.offer_peer("bob", &key(3, 3)));
+    assert!(store.offer_peer("bob", &key(3, 3)).unwrap());
     assert_eq!(store.peer("bob"), Some(key(3, 3)));
     let short = IntakeKeyState {
         generation: 9,
         key: vec![1; 31],
     };
-    assert!(!store.offer_peer("bob", &short), "a malformed key");
+    assert!(!store.offer_peer("bob", &short).unwrap(), "a malformed key");
     assert_eq!(store.peer("bob"), Some(key(3, 3)));
     assert_eq!(store.peer("carol"), None);
 }
