@@ -49,7 +49,7 @@ pub fn seal(name: &str, identity_keys: &[Vec<u8>]) -> Option<Vec<u8>> {
     let copies: Vec<bytes::Bytes> = identity_keys
         .iter()
         .filter_map(|key| {
-            construct_core::crypto::sealed_sender::seal_to_x25519_public(&plaintext, key)
+            construct_core::crypto::x25519_box::seal_to_x25519_public(&plaintext, key)
                 .map_err(|e| tracing::warn!("a device key not sealed to: {e}"))
                 .ok()
                 .map(Into::into)
@@ -68,7 +68,7 @@ pub fn open(blob: &[u8], identity_secret: &[u8]) -> Option<Description> {
     let sealed = SealedDeviceMetadata::decode(blob).ok()?;
     sealed.copies.iter().find_map(|copy| {
         let plaintext =
-            construct_core::crypto::sealed_sender::open_with_x25519_secret(copy, identity_secret)
+            construct_core::crypto::x25519_box::open_with_x25519_secret(copy, identity_secret)
                 .ok()?;
         let meta = DeviceMetadata::decode(plaintext.as_slice()).ok()?;
         Some(Description {

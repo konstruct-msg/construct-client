@@ -216,22 +216,19 @@ impl Store<'_> {
     /// `account` handed us their key: kept when its generation is above the one held
     /// (`intake_offer`) — a late card, or an old build's per-device key, does not replace the
     /// account's current one. Whether it was kept.
-    pub fn offer_peer(&self, account: &str, offered: &IntakeKeyState) -> bool {
+    pub fn offer_peer(&self, account: &str, offered: &IntakeKeyState) -> anyhow::Result<bool> {
         use construct_core::intake::{IntakeOffer, intake_offer};
-        match intake_offer(self.peer(account).as_ref(), offered) {
+        let slot = peer_slot(account);
+        let held = self.0.secure_load(&slot)?.and_then(|bytes| decode(&bytes));
+        match intake_offer(held.as_ref(), offered) {
             Ok(IntakeOffer::Adopt) => {
-                match self.0.secure_save(&peer_slot(account), &encode(offered)) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "contact's intake key not kept");
-                        false
-                    }
-                }
+                self.0.secure_save(&slot, &encode(offered))?;
+                Ok(true)
             }
-            Ok(IntakeOffer::Keep) => false,
+            Ok(IntakeOffer::Keep) => Ok(false),
             Err(e) => {
                 tracing::warn!(error = ?e, "contact sent a malformed intake key");
-                false
+                Ok(false)
             }
         }
     }

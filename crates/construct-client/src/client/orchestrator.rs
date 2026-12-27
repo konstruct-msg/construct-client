@@ -38,7 +38,7 @@ impl Client {
             .for_account(&self.user_id);
         let read_storage = storage.clone();
 
-        let core_client = crate::prekeys::restore_client(
+        let keys = crate::prekeys::restore_keys(
             &storage,
             identity_secret,
             signing_secret,
@@ -49,7 +49,7 @@ impl Client {
         // The core's id for us is this device's, as every peer's core knows us: it enters the
         // ratchet's associated data and the envelope keys (iOS passes the same,
         // `SessionAddressing.localIdentity`).
-        let mut orchestrator = Orchestrator::new(core_client, self.device_id.clone());
+        let mut orchestrator = Orchestrator::new(keys, self.device_id.clone());
         let prekeys_whole = crate::prekeys::restore_prekeys(&mut orchestrator, &storage)
             .map_err(|e| format!("Prekey restore error: {e}"))?;
 
@@ -121,10 +121,25 @@ impl Client {
             let prefs = prefs.unwrap_or_default();
             tokio::task::spawn_blocking(move || media.evict(prefs.quota, prefs.keep_days));
         }
+        let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let inbox = self.inbox.clone();
+        let relay = tokio::spawn(async move {
+            while let Some(event) = updates.recv().await {
+                if inbox
+                    .send(super::Inbox::Orchestrator(Box::new(event)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        if let Some(old) = self.orchestrator_events.replace(relay.abort_handle()) {
+            old.abort();
+        }
         let orch_handle = spawn_orchestrator_task(
             orchestrator,
             storage,
-            self.events.clone(),
+            events,
             self.grpc.clone(),
             anonymous.clone(),
             cursor.clone(),

@@ -32,11 +32,12 @@ use super::{Client, ClientEvent};
 use crate::grpc::route::{self, Route};
 use crate::local_store::LocalStore;
 use crate::veil::trust::{self, Disputes, Front};
+use crate::veil::tunnel::SessionDial;
 use crate::veil::tunnel::Tunnel;
 use construct_core::rule_state::network::transport_route::{
     Config, Effect, Event, Mode, State, Via, initial, reduce,
 };
-use construct_veil::veil::{DialObserver, DialOutcome};
+use construct_veil::veil::DialOutcome;
 
 const KEY_MODE: &str = "veil.mode";
 const KEY_SK: &str = "veil.sk";
@@ -500,7 +501,7 @@ impl Client {
                 VeilMode::On => Mode::On,
                 _ => Mode::Auto,
             },
-            state: State::Direct { fails: 0 },
+            state: State::DIRECT,
             source,
             sk,
             holder: self.veil_tunnel.clone(),
@@ -527,6 +528,7 @@ enum Input {
     /// A dial to this front ended; whether it came up.
     Dialed {
         relay: String,
+        port: u16,
         up: bool,
     },
     CooldownElapsed,
@@ -625,8 +627,16 @@ impl Router {
                 self.starting = false;
                 Event::ProxyStartFailed
             }
-            Input::Dialed { relay, up: true } => Event::FrontDialed { relay },
-            Input::Dialed { relay, up: false } => Event::FrontDialFailed { relay },
+            Input::Dialed {
+                relay,
+                port,
+                up: true,
+            } => Event::FrontDialed { relay, port },
+            Input::Dialed {
+                relay,
+                port,
+                up: false,
+            } => Event::FrontDialFailed { relay, port },
             Input::CooldownElapsed => Event::CooldownElapsed,
         })
     }
@@ -758,8 +768,8 @@ fn dial_observer(
     front: Front,
     disputes: Disputes,
     tx: tokio::sync::mpsc::UnboundedSender<Input>,
-) -> DialObserver {
-    Arc::new(move |relay, outcome| {
+) -> SessionDial {
+    Arc::new(move |relay, port, outcome| {
         if relay != front.relay {
             return;
         }
@@ -769,6 +779,7 @@ fn dial_observer(
         disputes.dialed(relay, &front.spki, outcome);
         let _ = tx.send(Input::Dialed {
             relay: relay.to_owned(),
+            port,
             up: outcome == DialOutcome::Up,
         });
     })

@@ -47,25 +47,25 @@ fn a_dial_reaches_the_router_and_a_foreign_key_disputes_the_pin() {
     let disputes = Disputes::default();
     let hear = dial_observer(f.clone(), disputes.clone(), tx);
     let mut next = || match rx.try_recv() {
-        Ok(Input::Dialed { relay, up }) => Some((relay, up)),
+        Ok(Input::Dialed { relay, up, .. }) => Some((relay, up)),
         Ok(_) => panic!("not a dial"),
         Err(_) => None,
     };
 
-    hear("a:443", DialOutcome::Failed);
+    hear("a:443", 1, DialOutcome::Failed);
     assert_eq!(next(), Some(("a:443".into(), false)));
     assert!(!disputes.disputed(&f));
 
-    hear("a:443", DialOutcome::PinMismatch);
+    hear("a:443", 1, DialOutcome::PinMismatch);
     assert_eq!(next(), Some(("a:443".into(), false)));
     assert!(disputes.disputed(&f));
 
-    hear("b:443", DialOutcome::Up);
-    hear("b:443", DialOutcome::PinMismatch);
+    hear("b:443", 1, DialOutcome::Up);
+    hear("b:443", 1, DialOutcome::PinMismatch);
     assert_eq!(next(), None);
     assert!(disputes.disputed(&f) && !disputes.disputed(&front("b:443")));
 
-    hear("a:443", DialOutcome::Up);
+    hear("a:443", 1, DialOutcome::Up);
     assert_eq!(next(), Some(("a:443".into(), true)));
     assert!(!disputes.disputed(&f));
 }
@@ -122,7 +122,7 @@ async fn a_tunnel_tells_of_a_front_that_is_not_there() {
     let heard = tokio::time::timeout(Duration::from_secs(10), rx.recv())
         .await
         .expect("the dial is told");
-    assert!(matches!(heard, Some(Input::Dialed { relay: r, up: false }) if r == relay));
+    assert!(matches!(heard, Some(Input::Dialed { relay: r, up: false, port: 0 }) if r == relay));
 }
 
 fn router(mode: Mode, state: State, source: Fronts) -> Router {
@@ -151,6 +151,7 @@ fn active(relay: &str) -> State {
         since_ms: 0,
         soft_fails: Default::default(),
         front_fails: 0,
+        recovering_silent_stream: false,
     }
 }
 
@@ -164,9 +165,10 @@ fn the_router_tells_the_rule_what_it_heard() {
         let mut r = router(Mode::On, active("a:443"), Fronts::Armed(front("a:443")));
         for input in inputs {
             let input = match input {
-                Input::Dialed { relay, up } => Input::Dialed {
+                Input::Dialed { relay, up, port } => Input::Dialed {
                     relay: relay.clone(),
                     up: *up,
+                    port: *port,
                 },
                 Input::Report(r) => Input::Report(*r),
                 _ => unreachable!(),
@@ -178,6 +180,7 @@ fn the_router_tells_the_rule_what_it_heard() {
     };
     let dial = |up| Input::Dialed {
         relay: "a:443".into(),
+        port: 1,
         up,
     };
     assert!(heard(&[dial(false), dial(false)]));

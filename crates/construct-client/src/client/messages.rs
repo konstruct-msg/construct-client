@@ -2,7 +2,8 @@
 
 use uuid::Uuid;
 
-use super::{Client, ClientEvent};
+use super::{Client, ClientEvent, TranscriptTarget};
+use crate::bridge::BridgeEvent;
 use crate::content::{Content, QUOTE_PREVIEW_CHARS, Quote};
 use crate::local_store::StoredMessage;
 
@@ -80,12 +81,12 @@ impl Client {
             return;
         };
         match store.delete_message(&message_id) {
-            Ok(()) => self.emit(ClientEvent::Bridge(
-                crate::bridge::BridgeEvent::MessageDeleted {
+            Ok(()) => {
+                self.on_orchestrator_event(ClientEvent::Bridge(BridgeEvent::MessageDeleted {
                     peer_id: message.peer_id,
                     message_id,
-                },
-            )),
+                }))
+            }
             Err(e) => self.emit(ClientEvent::Notice(format!("Not deleted: {e}"))),
         }
     }
@@ -214,6 +215,87 @@ impl Client {
 
     fn held(&self, message_id: &str) -> Option<StoredMessage> {
         self.store.as_ref()?.message(message_id).ok()?
+    }
+
+    pub(super) fn on_orchestrator_event(&self, event: ClientEvent) {
+        let peer = match &event {
+            ClientEvent::Bridge(BridgeEvent::NewMessage { message }) => {
+                if self.visible_chat.as_deref() != Some(&message.peer_id)
+                    && let Some(store) = &self.store
+                    && let Err(error) = store.count_unread(&message.peer_id)
+                {
+                    tracing::warn!(%error, "could not record unread message");
+                }
+                Some(message.peer_id.as_str())
+            }
+            ClientEvent::Bridge(
+                BridgeEvent::OwnMessage { message } | BridgeEvent::MessageChanged { message },
+            ) => Some(message.peer_id.as_str()),
+            ClientEvent::Bridge(BridgeEvent::MessageDeleted { peer_id, .. }) => {
+                Some(peer_id.as_str())
+            }
+            _ => None,
+        };
+        if let Some(peer) = peer {
+            self.emit_chat_summary(peer);
+        }
+        self.emit(event);
+    }
+
+    pub(super) fn load_chat_summaries(&self) {
+        let Some(store) = &self.store else { return };
+        match store.chat_summaries() {
+            Ok(rows) => self.emit(ClientEvent::ChatSummaries(rows)),
+            Err(error) => tracing::warn!(%error, "could not read chats"),
+        }
+    }
+
+    fn emit_chat_summary(&self, peer: &str) {
+        let Some(store) = &self.store else { return };
+        match store.chat_summary(peer) {
+            Ok(Some(row)) => self.emit(ClientEvent::ChatSummaries(vec![row])),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "could not read chat"),
+        }
+    }
+
+    pub(super) fn set_visible_chat(&mut self, peer: Option<String>) {
+        if let (Some(peer), Some(store)) = (&peer, &self.store) {
+            match store.read_chat(peer) {
+                Ok(()) => self.emit_chat_summary(peer),
+                Err(error) => tracing::warn!(%error, "could not mark chat read"),
+            }
+        }
+        self.visible_chat = peer;
+    }
+
+    pub(super) fn find_in_chat(&self, peer_id: String, query: String) {
+        let Some(store) = &self.store else { return };
+        match store.search_chat(&peer_id, &query) {
+            Ok(message_ids) => self.emit(ClientEvent::ChatMatches {
+                peer_id,
+                query,
+                message_ids,
+            }),
+            Err(error) => self.emit(ClientEvent::Notice(format!("Search failed: {error}"))),
+        }
+    }
+
+    pub(super) fn read_transcript(&self, peer_id: String, target: TranscriptTarget, request: u32) {
+        let Some(store) = &self.store else { return };
+        match store.transcript(&peer_id, &target) {
+            Ok((messages, anchor, has_newer)) => self.emit(ClientEvent::Transcript {
+                peer_id,
+                request,
+                messages,
+                anchor,
+                has_newer,
+                first_unread: matches!(target, TranscriptTarget::FirstUnread),
+            }),
+            Err(error) => self.emit(ClientEvent::Notice(format!(
+                "Could not open history: {error}"
+            ))),
+        }
     }
 
     /// The last `limit` stored messages with one person, oldest first.
