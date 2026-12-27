@@ -45,8 +45,16 @@ use crate::{
     bridge::{BridgeEvent, TokenRefreshMsg},
     config::{Session, SessionState, TransportConfig},
     grpc::GrpcClient,
-    local_store::{StoredContact, StoredMessage},
+    local_store::{ChatSummary, StoredContact, StoredMessage},
 };
+
+/// Where a transcript window opens.
+#[derive(Debug)]
+pub enum TranscriptTarget {
+    Latest,
+    FirstUnread,
+    Message(String),
+}
 
 /// What a front end asks the client to do.
 pub enum ClientCommand {
@@ -124,6 +132,17 @@ pub enum ClientCommand {
     LoadHistory {
         peer_id: String,
         limit: usize,
+    },
+    LoadChatSummaries,
+    SetVisibleChat(Option<String>),
+    FindInChat {
+        peer_id: String,
+        query: String,
+    },
+    ReadTranscript {
+        peer_id: String,
+        target: TranscriptTarget,
+        request: u32,
     },
     /// Fetch and open file `index` of a message ([`ClientEvent::Media`]).
     LoadMedia {
@@ -328,6 +347,20 @@ pub enum ClientEvent {
         peer_id: String,
         messages: Vec<StoredMessage>,
     },
+    ChatSummaries(Vec<ChatSummary>),
+    ChatMatches {
+        peer_id: String,
+        query: String,
+        message_ids: Vec<String>,
+    },
+    Transcript {
+        peer_id: String,
+        request: u32,
+        messages: Vec<StoredMessage>,
+        anchor: Option<String>,
+        first_unread: bool,
+        has_newer: bool,
+    },
     /// File `index` of a message, opened — or why not.
     Media {
         message_id: String,
@@ -424,6 +457,7 @@ pub struct AccountInfo {
 /// The client's inbox: commands from the front end, and results from its own background work.
 enum Inbox {
     Command(ClientCommand),
+    Orchestrator(Box<ClientEvent>),
     Auth(AuthMsg),
     TokenRefresh(TokenRefreshMsg),
     /// MessageStream got gRPC 16 — refresh the bearer, do not wipe keys.
@@ -560,6 +594,8 @@ pub(crate) struct Client {
     stream_tx: Option<mpsc::Sender<crate::streaming::StreamCmd>>,
     /// The people the stream is subscribed for, in the order they were added.
     contact_ids: Vec<String>,
+    visible_chat: Option<String>,
+    orchestrator_events: Option<tokio::task::AbortHandle>,
     /// A link waiting for the phone's approval.
     link_task: Option<tokio::task::AbortHandle>,
     /// History being sent over the local network.
@@ -629,6 +665,8 @@ impl Client {
             orch_handle: None,
             stream_tx: None,
             contact_ids: Vec::new(),
+            visible_chat: None,
+            orchestrator_events: None,
             link_task: None,
             nearby_task: None,
             history_listener: None,
@@ -652,6 +690,10 @@ impl Client {
         while let Some(message) = inbox.recv().await {
             match message {
                 Inbox::Command(command) => self.handle(command),
+                Inbox::Orchestrator(event) if self.store.is_some() => {
+                    self.on_orchestrator_event(*event)
+                }
+                Inbox::Orchestrator(_) => {}
                 Inbox::Auth(msg) => self.apply_auth(msg),
                 Inbox::TokenRefresh(msg) => self.apply_token_refresh(msg),
                 Inbox::StreamAuthRequired => self.refresh_token_now(),
@@ -701,6 +743,14 @@ impl Client {
             ClientCommand::React { message_id, emoji } => self.react(message_id, emoji),
             ClientCommand::DeleteMessage { message_id } => self.delete_message(message_id),
             ClientCommand::LoadHistory { peer_id, limit } => self.load_history(peer_id, limit),
+            ClientCommand::LoadChatSummaries => self.load_chat_summaries(),
+            ClientCommand::SetVisibleChat(peer) => self.set_visible_chat(peer),
+            ClientCommand::FindInChat { peer_id, query } => self.find_in_chat(peer_id, query),
+            ClientCommand::ReadTranscript {
+                peer_id,
+                target,
+                request,
+            } => self.read_transcript(peer_id, target, request),
             ClientCommand::LoadMedia { message_id, index } => self.load_media(message_id, index),
             ClientCommand::FindContact { query } => self.find_contact(&query),
             ClientCommand::AddContact { user_id, username } => self.add_contact(user_id, username),

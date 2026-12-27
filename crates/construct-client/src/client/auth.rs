@@ -659,6 +659,10 @@ impl Client {
     }
 
     fn stop_session(&mut self) {
+        self.visible_chat = None;
+        if let Some(relay) = self.orchestrator_events.take() {
+            relay.abort();
+        }
         // Dropping the handle stops the orchestrator task; the stream worker is told.
         self.orch_handle = None;
         self.stop_history_listener();

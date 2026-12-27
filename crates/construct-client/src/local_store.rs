@@ -121,6 +121,15 @@ pub struct StoredContact {
     pub blocked: bool,
 }
 
+/// The latest stored message and local unread count of one chat.
+#[derive(Debug, Clone)]
+pub struct ChatSummary {
+    pub peer_id: String,
+    pub preview: Option<String>,
+    pub timestamp_ms: Option<i64>,
+    pub unread: u32,
+}
+
 /// Our profile as we share it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnProfileView {
@@ -843,20 +852,121 @@ impl LocalStore {
         let rows =
             self.store
                 .messages_before(&chat.id, None, limit.try_into().unwrap_or(u32::MAX))?;
-        let reactions = self.store.reactions_in_chat(&chat.id)?;
-        let mut messages: Vec<StoredMessage> = rows
-            .into_iter()
-            .map(|m| {
-                let on_it: Vec<Reaction> = reactions
-                    .iter()
-                    .filter(|r| r.target_message_id == m.id)
-                    .cloned()
-                    .collect();
-                view_message(m, peer, &on_it)
-            })
-            .collect();
+        let mut messages = self.transcript_rows(&chat.id, peer, rows)?;
         messages.sort_by_key(|m| m.timestamp_ms);
         Ok(messages)
+    }
+
+    pub(crate) fn chat_summaries(&self) -> Result<Vec<ChatSummary>> {
+        self.store
+            .chats()?
+            .into_iter()
+            .map(|chat| self.summarize(chat))
+            .collect()
+    }
+
+    pub(crate) fn chat_summary(&self, peer: &str) -> Result<Option<ChatSummary>> {
+        self.store
+            .chat_for_peer(peer)?
+            .map(|chat| self.summarize(chat))
+            .transpose()
+    }
+
+    fn summarize(&self, chat: Chat) -> Result<ChatSummary> {
+        let last = self.store.messages_before(&chat.id, None, 1)?.pop();
+        Ok(ChatSummary {
+            timestamp_ms: last.as_ref().map(|message| message.timestamp),
+            preview: last.map(|message| preview(&view_message(message, &chat.peer_id, &[]))),
+            peer_id: chat.peer_id,
+            unread: u32::try_from(chat.unread_count).unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn read_chat(&self, peer: &str) -> Result<()> {
+        if let Some(chat) = self.store.chat_for_peer(peer)? {
+            self.store.set_unread(&chat.id, 0)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn count_unread(&self, peer: &str) -> Result<()> {
+        if let Some(chat) = self.store.chat_for_peer(peer)? {
+            self.store.increment_unread(&chat.id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn search_chat(&self, peer: &str, query: &str) -> Result<Vec<String>> {
+        let Some(chat) = self.store.chat_for_peer(peer)? else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .store
+            .search_chat(&chat.id, query, u32::MAX)?
+            .into_iter()
+            .map(|hit| hit.message_id)
+            .collect())
+    }
+
+    pub(crate) fn transcript(
+        &self,
+        peer: &str,
+        target: &crate::client::TranscriptTarget,
+    ) -> Result<(Vec<StoredMessage>, Option<String>, bool)> {
+        use crate::client::TranscriptTarget;
+        const PAGE: u32 = 200;
+        const CONTEXT: u32 = 20;
+        let Some(chat) = self.store.chat_for_peer(peer)? else {
+            return Ok((Vec::new(), None, false));
+        };
+        let place = match target {
+            TranscriptTarget::Latest => None,
+            TranscriptTarget::FirstUnread => self.store.first_unread(&chat.id)?,
+            TranscriptTarget::Message(id) => self
+                .store
+                .message(id)?
+                .filter(|message| message.chat_id == chat.id)
+                .map(|message| construct_store::MessagePlace {
+                    message_id: message.id,
+                    order_key: message.order_key,
+                }),
+        };
+        let (rows, has_newer) = if let Some(place) = &place {
+            let at = (place.order_key.as_str(), place.message_id.as_str());
+            let mut rows = self.store.messages_before(&chat.id, Some(at), CONTEXT)?;
+            let mut onward = self.store.messages_from(&chat.id, at, PAGE + 1)?;
+            let has_newer = onward.len() > PAGE as usize;
+            onward.truncate(PAGE as usize);
+            rows.extend(onward);
+            (rows, has_newer)
+        } else {
+            (self.store.messages_before(&chat.id, None, PAGE)?, false)
+        };
+        Ok((
+            self.transcript_rows(&chat.id, peer, rows)?,
+            place.map(|place| place.message_id),
+            has_newer,
+        ))
+    }
+
+    fn transcript_rows(
+        &self,
+        chat_id: &str,
+        peer: &str,
+        rows: Vec<Message>,
+    ) -> Result<Vec<StoredMessage>> {
+        let reactions = self.store.reactions_in_chat(chat_id)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let on_it: Vec<_> = reactions
+                    .iter()
+                    .filter(|r| r.target_message_id == row.id)
+                    .cloned()
+                    .collect();
+                view_message(row, peer, &on_it)
+            })
+            .collect())
     }
 
     pub fn mark_delivered(&self, message_id: &str) -> Result<()> {
@@ -1175,6 +1285,77 @@ mod tests {
 
     /// The notice outlives a restart with the reports it was made of, and a closed one stays
     /// closed for the same report.
+    #[test]
+    fn chat_navigation_reaches_unread_and_search_matches_outside_the_latest_page() {
+        use crate::client::TranscriptTarget;
+        let store = LocalStore::open_in_memory().unwrap();
+        for index in 0..230 {
+            let text = if index == 10 {
+                "orchard journal"
+            } else {
+                "another entry"
+            };
+            store
+                .store_message(&message(
+                    &format!("m{index}"),
+                    text,
+                    "received",
+                    1000 + index,
+                ))
+                .unwrap();
+            if index >= 15 {
+                store.count_unread("alice").unwrap();
+            }
+        }
+        let mut elsewhere = message("elsewhere", "orchard too", "received", 1001);
+        elsewhere.peer_id = "bob".into();
+        store.store_message(&elsewhere).unwrap();
+
+        let summary = store.chat_summary("alice").unwrap().unwrap();
+        assert_eq!(summary.preview.as_deref(), Some("another entry"));
+        assert_eq!(summary.unread, 215);
+        let matches = store.search_chat("alice", "orchard").unwrap();
+        assert_eq!(matches, ["m10"]);
+        assert!(
+            !store
+                .transcript("alice", &TranscriptTarget::Latest)
+                .unwrap()
+                .0
+                .iter()
+                .any(|message| message.id == "m10")
+        );
+        let (page, anchor, has_newer) = store
+            .transcript("alice", &TranscriptTarget::Message(matches[0].clone()))
+            .unwrap();
+        assert_eq!(anchor.as_deref(), Some("m10"));
+        assert!(page.iter().any(|message| message.id == "m10"));
+        assert!(has_newer);
+        assert!(
+            store
+                .transcript("alice", &TranscriptTarget::Message("elsewhere".into()))
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .transcript("alice", &TranscriptTarget::FirstUnread)
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("m15")
+        );
+        store.read_chat("alice").unwrap();
+        assert_eq!(store.chat_summary("alice").unwrap().unwrap().unread, 0);
+        assert!(
+            store
+                .transcript("alice", &TranscriptTarget::FirstUnread)
+                .unwrap()
+                .1
+                .is_none()
+        );
+    }
+
     #[test]
     fn the_mailbox_gap_notice_is_kept_with_the_account() {
         use crate::mailbox_gap::Report;

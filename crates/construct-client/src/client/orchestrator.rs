@@ -121,10 +121,25 @@ impl Client {
             let prefs = prefs.unwrap_or_default();
             tokio::task::spawn_blocking(move || media.evict(prefs.quota, prefs.keep_days));
         }
+        let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let inbox = self.inbox.clone();
+        let relay = tokio::spawn(async move {
+            while let Some(event) = updates.recv().await {
+                if inbox
+                    .send(super::Inbox::Orchestrator(Box::new(event)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        if let Some(old) = self.orchestrator_events.replace(relay.abort_handle()) {
+            old.abort();
+        }
         let orch_handle = spawn_orchestrator_task(
             orchestrator,
             storage,
-            self.events.clone(),
+            events,
             self.grpc.clone(),
             anonymous.clone(),
             cursor.clone(),
